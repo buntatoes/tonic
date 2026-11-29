@@ -105,6 +105,21 @@ pub const SPCONTEXTSTATE = enum(i32) {
     SPCS_ENABLED = 1,
 };
 
+/// SAPI 5 SPEVENTLPARAMTYPE constants.
+pub const SpEventParamType = struct {
+    pub const SPET_LPARAM_IS_UNDEFINED: u16 = 0;
+    pub const SPET_LPARAM_IS_TOKEN: u16 = 1;
+    pub const SPET_LPARAM_IS_OBJECT: u16 = 2;
+    pub const SPET_LPARAM_IS_POINTER: u16 = 3;
+    pub const SPET_LPARAM_IS_STRING: u16 = 4;
+};
+
+/// SAPI 5 phrase / confidence constants.
+pub const SP_GETWHOLEPHRASE: u32 = 0xFFFF_FFFF;
+pub const SP_LOW_CONFIDENCE: i8 = -1;
+pub const SP_NORMAL_CONFIDENCE: i8 = 0;
+pub const SP_HIGH_CONFIDENCE: i8 = 1;
+
 /// SAPI 5 SPEVENT structure.
 pub const SPEVENT = extern struct {
     eEventId: u16 = 0,

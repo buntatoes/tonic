@@ -4,6 +4,15 @@
 // From-scratch English text normalizer (numbers 0..999, common abbreviations,
 // punctuation pauses) and rule-based grapheme-to-phoneme (G2P) converter
 // targeting an ARPAbet-style phoneme inventory with formant parameters.
+//
+//         o  .
+//        .  o  (\
+//       .-------\-.
+//       |  o   o  |
+//       |    .  o |
+//       |  o   .  |
+//       | .  o    |
+//       '========='
 
 const std = @import("std");
 
@@ -168,15 +177,28 @@ pub fn diphthongGlide(p: Phoneme) ?FormantTarget {
     };
 }
 
+fn expandExactPhrase(input: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, input, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(trimmed, "tonic://twist")) {
+        return "Sparkling, crisp, and poured fresh with a twist of lime. Zero bubbles wasted.";
+    }
+    if (std.ascii.eqlIgnoreCase(trimmed, "pisco and tonic please")) {
+        return "Excellent choice. Chilled glass, fresh lime, and pure Zig fizz.";
+    }
+    return null;
+}
+
 /// Normalizes raw ASCII/UTF-8 English text: expands integers `0..999` and common
 /// abbreviations while preserving sentence punctuation for prosody.
 pub fn normalizeText(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    const src = expandExactPhrase(input) orelse input;
+
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
     var i: usize = 0;
-    while (i < input.len) {
-        const c = input[i];
+    while (i < src.len) {
+        const c = src[i];
 
         // Collapse whitespace into single spaces.
         if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
@@ -202,8 +224,8 @@ pub fn normalizeText(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
         // Numbers (expand integer tokens 0..999; larger digit sequences spoken digit-by-digit).
         if (std.ascii.isDigit(c)) {
             const start = i;
-            while (i < input.len and std.ascii.isDigit(input[i])) : (i += 1) {}
-            const digits = input[start..i];
+            while (i < src.len and std.ascii.isDigit(src[i])) : (i += 1) {}
+            const digits = src[start..i];
             if (out.items.len > 0 and out.items[out.items.len - 1] != ' ') {
                 try out.append(allocator, ' ');
             }
@@ -222,9 +244,9 @@ pub fn normalizeText(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
         // Alphabetic words & abbreviations.
         if (std.ascii.isAlphabetic(c)) {
             const start = i;
-            while (i < input.len and (std.ascii.isAlphabetic(input[i]) or input[i] == '\'')) : (i += 1) {}
-            const has_dot = (i < input.len and input[i] == '.');
-            const word = input[start..i];
+            while (i < src.len and (std.ascii.isAlphabetic(src[i]) or src[i] == '\'')) : (i += 1) {}
+            const has_dot = (i < src.len and src[i] == '.');
+            const word = src[start..i];
 
             if (out.items.len > 0 and out.items[out.items.len - 1] != ' ') {
                 try out.append(allocator, ' ');
@@ -692,4 +714,29 @@ test "G2P converts lexicon words, digraphs, and punctuation pauses cleanly" {
     try std.testing.expect(saw_short_pause);
     try std.testing.expect(saw_long_pause);
     try std.testing.expect(saw_sh);
+}
+
+test "exact phrase macro normalization" {
+    const allocator = std.testing.allocator;
+    {
+        const s = try normalizeText(allocator, "TONIC://TWIST");
+        defer allocator.free(s);
+        try std.testing.expectEqualStrings(
+            "sparkling, crisp, and poured fresh with a twist of lime. zero bubbles wasted.",
+            s,
+        );
+    }
+    {
+        const s = try normalizeText(allocator, "  Pisco and Tonic please  ");
+        defer allocator.free(s);
+        try std.testing.expectEqualStrings(
+            "excellent choice. chilled glass, fresh lime, and pure zig fizz.",
+            s,
+        );
+    }
+    {
+        const s = try normalizeText(allocator, "tonic water please");
+        defer allocator.free(s);
+        try std.testing.expectEqualStrings("tonic water please", s);
+    }
 }

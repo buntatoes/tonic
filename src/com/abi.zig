@@ -110,6 +110,8 @@ pub const IID = struct {
     pub const IStream = Guid.from(0x0000000C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
     // SAPI 5 notifications and events
+    /// {259684DC-37C3-11D2-9603-00C04F8EE628}
+    pub const ISpNotifySink = Guid.from(0x259684DC, 0x37C3, 0x11D2, 0x96, 0x03, 0x00, 0xC0, 0x4F, 0x8E, 0xE6, 0x28);
     /// {5EFF4AEF-8487-11D2-961C-00C04F8EE628}
     pub const ISpNotifySource = Guid.from(0x5EFF4AEF, 0x8487, 0x11D2, 0x96, 0x1C, 0x00, 0xC0, 0x4F, 0x8E, 0xE6, 0x28);
     /// {BE7A9CCE-5F9E-11D2-960F-00C04F8EE628}
@@ -120,6 +122,10 @@ pub const IID = struct {
     pub const ISpVoice = Guid.from(0x6C44DF74, 0x72B9, 0x4992, 0xA1, 0xEC, 0xEF, 0x99, 0x6E, 0x04, 0x22, 0xD4);
 
     // SAPI 5 speech recognition
+    /// {1A5C0354-B621-4B5A-8791-D306ED379E53}
+    pub const ISpPhrase = Guid.from(0x1A5C0354, 0xB621, 0x4B5A, 0x87, 0x91, 0xD3, 0x06, 0xED, 0x37, 0x9E, 0x53);
+    /// {20B053BE-E235-43CD-9A2A-8D17A48B7842}
+    pub const ISpRecoResult = Guid.from(0x20B053BE, 0xE235, 0x43CD, 0x9A, 0x2A, 0x8D, 0x17, 0xA4, 0x8B, 0x78, 0x42);
     /// {5B4FB971-B115-4DE1-AD97-E482E3BF6EE4}
     pub const ISpProperties = Guid.from(0x5B4FB971, 0xB115, 0x4DE1, 0xAD, 0x97, 0xE4, 0x82, 0xE3, 0xBF, 0x6E, 0xE4);
     /// {C2B5F241-DAA0-4507-9E16-5A1EAA2B7A5C}
@@ -158,7 +164,10 @@ pub const CLSID_SpStream = CLSID.SpStream;
 
 pub const IID_IUnknown = IID.IUnknown;
 pub const IID_IClassFactory = IID.IClassFactory;
+pub const IID_ISpNotifySink = IID.ISpNotifySink;
 pub const IID_ISpVoice = IID.ISpVoice;
+pub const IID_ISpPhrase = IID.ISpPhrase;
+pub const IID_ISpRecoResult = IID.ISpRecoResult;
 pub const IID_ISpRecognizer = IID.ISpRecognizer;
 pub const IID_ISpRecoContext = IID.ISpRecoContext;
 pub const IID_ISpRecoGrammar = IID.ISpRecoGrammar;

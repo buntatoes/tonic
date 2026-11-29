@@ -6,12 +6,15 @@
 // - Pre-emphasis filter (alpha = 0.97)
 // - Hamming windowing
 // - 26-band triangular Mel filterbank
-// - Log energy + DCT-II producing 13 MFCC coefficients per 10 ms frame.
+// - Log energy + DCT-II producing 13 static MFCCs per 10 ms frame
+// - Per-utterance Cepstral Mean and Variance Normalization (CMVN)
+// - First-order temporal Delta (Δ) MFCCs forming 26-dimensional feature vectors.
 
 const std = @import("std");
 
 pub const NUM_MEL_FILTERS: usize = 26;
 pub const NUM_MFCC: usize = 13;
+pub const NUM_FEATURES: usize = NUM_MFCC * 2; // 13 static + 13 delta
 pub const FFT_SIZE: usize = 512;
 pub const HALF_FFT: usize = FFT_SIZE / 2 + 1;
 
@@ -21,6 +24,7 @@ pub const Complex = struct {
 };
 
 pub const MfccFrame = [NUM_MFCC]f32;
+pub const FeatureFrame = [NUM_FEATURES]f32;
 
 /// In-place Radix-2 Cooley-Tukey iterative FFT (buffer length must be a power of two).
 pub fn fftRadix2(buf: []Complex) void {
@@ -118,8 +122,8 @@ pub fn buildMelFilterbank(sample_rate: u32) [NUM_MEL_FILTERS][HALF_FFT]f32 {
     return bank;
 }
 
-/// Extracts 13-dimensional MFCC vectors with 10 ms frame hop and 25 ms analysis window.
-/// Supports arbitrary sample rates (e.g. 16000 Hz or 22050 Hz).
+/// Extracts 13-dimensional CMVN-normalized MFCC vectors with 10 ms frame hop
+/// and 25 ms analysis window. Supports arbitrary sample rates (e.g. 16000 Hz or 22050 Hz).
 pub fn extractMfcc(
     allocator: std.mem.Allocator,
     samples: []const f32,
@@ -204,23 +208,103 @@ pub fn extractMfcc(
         frames[f] = mfcc;
     }
 
-    // Apply per-utterance Cepstral Mean Normalization (CMN) on C1..C12 for channel invariance.
-    if (frames.len > 1) {
-        var mean: MfccFrame = @splat(0.0);
-        for (frames) |fr| {
-            for (1..NUM_MFCC) |c| mean[c] += fr[c];
-        }
-        const inv_frames = 1.0 / @as(f32, @floatFromInt(frames.len));
-        for (1..NUM_MFCC) |c| mean[c] *= inv_frames;
-        for (frames) |*fr| {
-            for (1..NUM_MFCC) |c| fr[c] -= mean[c];
-        }
-    }
+    // Apply per-utterance Cepstral Mean and Variance Normalization (CMVN) on C1..C12
+    // for robustness across speaker pitch, volume, and microphone EQ variations.
+    applyCmvn(frames);
 
     return frames;
 }
 
-/// Convenience helper converting 16-bit PCM into f32 and extracting MFCC frames.
+/// Applies per-utterance Cepstral Mean & Variance Normalization (CMVN) across C1..C12.
+pub fn applyCmvn(frames: []MfccFrame) void {
+    if (frames.len <= 1) return;
+
+    var mean: MfccFrame = @splat(0.0);
+    for (frames) |fr| {
+        for (1..NUM_MFCC) |c| mean[c] += fr[c];
+    }
+    const inv_frames = 1.0 / @as(f32, @floatFromInt(frames.len));
+    for (1..NUM_MFCC) |c| mean[c] *= inv_frames;
+
+    var variance: MfccFrame = @splat(0.0);
+    for (frames) |fr| {
+        for (1..NUM_MFCC) |c| {
+            const d = fr[c] - mean[c];
+            variance[c] += d * d;
+        }
+    }
+
+    var inv_std: MfccFrame = @splat(1.0);
+    for (1..NUM_MFCC) |c| {
+        const sigma = @sqrt(variance[c] * inv_frames);
+        inv_std[c] = if (sigma > 1e-3) 1.0 / sigma else 1.0;
+    }
+
+    for (frames) |*fr| {
+        for (1..NUM_MFCC) |c| {
+            fr[c] = (fr[c] - mean[c]) * inv_std[c];
+        }
+    }
+}
+
+/// Computes 26-dimensional acoustic features (13 static CMVN MFCC + 13 regression Delta MFCC).
+pub fn computeDeltas(allocator: std.mem.Allocator, static_frames: []const MfccFrame) ![]FeatureFrame {
+    const out = try allocator.alloc(FeatureFrame, static_frames.len);
+    errdefer allocator.free(out);
+    if (static_frames.len == 0) return out;
+
+    const last_idx = static_frames.len - 1;
+    // Regression window N = 2 -> denominator 2 * (1^2 + 2^2) = 10.
+    const denom: f32 = 10.0;
+
+    for (0..static_frames.len) |t| {
+        var feat: FeatureFrame = undefined;
+        for (0..NUM_MFCC) |c| {
+            feat[c] = static_frames[t][c];
+        }
+
+        const p1 = @min(last_idx, t + 1);
+        const p2 = @min(last_idx, t + 2);
+        const m1 = if (t >= 1) t - 1 else 0;
+        const m2 = if (t >= 2) t - 2 else 0;
+
+        for (0..NUM_MFCC) |c| {
+            const num = (static_frames[p1][c] - static_frames[m1][c]) +
+                2.0 * (static_frames[p2][c] - static_frames[m2][c]);
+            feat[NUM_MFCC + c] = num / denom;
+        }
+        out[t] = feat;
+    }
+
+    return out;
+}
+
+/// Extracts full 26-dimensional CMVN static + Delta MFCC feature vectors from f32 PCM.
+pub fn extractFeatures(
+    allocator: std.mem.Allocator,
+    samples: []const f32,
+    sample_rate: u32,
+) ![]FeatureFrame {
+    const static_frames = try extractMfcc(allocator, samples, sample_rate);
+    defer allocator.free(static_frames);
+    return computeDeltas(allocator, static_frames);
+}
+
+/// Convenience helper converting 16-bit PCM into f32 and extracting 26-dim CMVN + Delta features.
+pub fn extractFeaturesPcm16(
+    allocator: std.mem.Allocator,
+    pcm: []const i16,
+    sample_rate: u32,
+) ![]FeatureFrame {
+    const f32_buf = try allocator.alloc(f32, pcm.len);
+    defer allocator.free(f32_buf);
+    for (pcm, 0..) |s, idx| {
+        f32_buf[idx] = @as(f32, @floatFromInt(s)) / 32768.0;
+    }
+    return extractFeatures(allocator, f32_buf, sample_rate);
+}
+
+/// Convenience helper converting 16-bit PCM into f32 and extracting static 13-dim MFCC frames.
 pub fn extractMfccPcm16(
     allocator: std.mem.Allocator,
     pcm: []const i16,
@@ -256,15 +340,18 @@ test "Radix-2 FFT detects exact sinusoidal peak frequency" {
     try std.testing.expect(best_mag > 250.0);
 }
 
-test "MFCC extractor produces 13 finite coefficients per 10ms frame" {
+test "MFCC extractor produces CMVN static + 26-dim Delta features cleanly" {
     const allocator = std.testing.allocator;
     const sr: u32 = 16000;
     const samples = try allocator.alloc(f32, sr / 2); // 500 ms
     defer allocator.free(samples);
 
+    // Frequency-swept signal so MFCCs vary across frames (non-zero variance and deltas).
     for (samples, 0..) |*s, i| {
         const t = @as(f32, @floatFromInt(i)) / @as(f32, sr);
-        s.* = 0.5 * @sin(2.0 * std.math.pi * 440.0 * t) + 0.25 * @sin(2.0 * std.math.pi * 1320.0 * t);
+        const f1 = 300.0 + 900.0 * t;
+        const f2 = 1800.0 - 700.0 * t;
+        s.* = 0.5 * @sin(2.0 * std.math.pi * f1 * t) + 0.25 * @sin(2.0 * std.math.pi * f2 * t);
     }
 
     const frames = try extractMfcc(allocator, samples, sr);
@@ -273,8 +360,28 @@ test "MFCC extractor produces 13 finite coefficients per 10ms frame" {
     // ~48 frames for 500ms with 25ms window and 10ms hop.
     try std.testing.expect(frames.len >= 45 and frames.len <= 50);
     for (frames) |fr| {
-        for (fr) |v| {
-            try std.testing.expect(std.math.isFinite(v));
-        }
+        for (fr) |v| try std.testing.expect(std.math.isFinite(v));
     }
+
+    // Verify CMVN normalized C1..C12 to ~zero mean and ~unit variance.
+    var mean_c1: f32 = 0.0;
+    for (frames) |fr| mean_c1 += fr[1];
+    mean_c1 /= @as(f32, @floatFromInt(frames.len));
+    try std.testing.expect(@abs(mean_c1) < 1e-4);
+
+    var var_c1: f32 = 0.0;
+    for (frames) |fr| var_c1 += fr[1] * fr[1];
+    var_c1 /= @as(f32, @floatFromInt(frames.len));
+    try std.testing.expect(@abs(var_c1 - 1.0) < 0.05);
+
+    const feats = try extractFeatures(allocator, samples, sr);
+    defer allocator.free(feats);
+    try std.testing.expectEqual(frames.len, feats.len);
+
+    var delta_energy: f32 = 0.0;
+    for (feats) |ft| {
+        for (ft) |v| try std.testing.expect(std.math.isFinite(v));
+        for (NUM_MFCC..NUM_FEATURES) |d| delta_energy += @abs(ft[d]);
+    }
+    try std.testing.expect(delta_energy > 0.5);
 }

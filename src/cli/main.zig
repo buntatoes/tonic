@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Native Linux CLI for Tonic (`tonic info`, `tonic speak "<text>" --wav <out.wav>`).
+// Native Linux CLI for Tonic (`tonic info`, `tonic speak`, `tonic recognize`).
 
 const std = @import("std");
 const tonic = @import("tonic");
@@ -38,7 +38,8 @@ fn printUsage() void {
         \\
         \\Usage:
         \\  tonic info
-        \\  tonic speak "<text>" [--wav <out.wav>] [--rate <-10..10>] [--volume <0..100>]
+        \\  tonic speak "<text>" [--wav <out.wav>] [--rate <-10..10>] [--volume <0..100>] [--ssml]
+        \\  tonic recognize <input.wav> --grammar <file.xml> [--phrase "<cmd>" ...]
         \\  tonic --version
         \\  tonic --help
         \\
@@ -59,10 +60,11 @@ fn cmdInfo(allocator: std.mem.Allocator) !u8 {
         allocator,
         \\Tonic {s}
         \\  License:            Apache-2.0 (from-scratch pure Zig, zero bundled GPLv3 libraries)
-        \\  TTS Engine:         Klatt-style 3-formant resonator synthesizer ({d} Hz, 16-bit PCM / f32)
+        \\  TTS Engine:         Klatt-style 3-formant resonator synthesizer ({d} Hz, 16-bit PCM / f32) + SSML/SAPI XML
         \\  Phoneme Inventory:  {d} ARPAbet-style phonemes + English G2P & number normalizer
-        \\  ASR Engine:         Radix-2 FFT ({d}-pt), {d}-band Mel filterbank, {d} MFCCs, VAD + banded DTW
-        \\  SAPI 5 Frontend:    sapi.dll (ISpVoice, ISpRecognizer, ISpRecoContext, ISpRecoGrammar, tokens)
+        \\  ASR Engine:         Radix-2 FFT ({d}-pt), {d}-band Mel, {d}-dim CMVN+Delta MFCC, adaptive VAD, multi-rate DTW
+        \\  Grammar Formats:    W3C SRGS XML, SAPI 5 XML, and plain phrase lists
+        \\  SAPI 5 Frontend:    sapi.dll (ISpVoice, ISpRecognizer, ISpRecoContext, ISpRecoGrammar, ISpRecoResult, ISpNotifySource)
         \\  Active Host Bridge: {s}
         \\  Host Probe Disabled:{s}
         \\  speechd Library:    {s}
@@ -74,7 +76,7 @@ fn cmdInfo(allocator: std.mem.Allocator) !u8 {
             tonic.tts.phonemes.PHONEME_COUNT,
             tonic.asr.mfcc.FFT_SIZE,
             tonic.asr.mfcc.NUM_MEL_FILTERS,
-            tonic.asr.mfcc.NUM_MFCC,
+            tonic.asr.mfcc.NUM_FEATURES,
             backend_name,
             if (st.host_probe_disabled) " yes (TONIC_NO_HOST_SPEECH)" else " no",
             if (st.speechd_library_found) "detected" else "not found (using built-in formant synth)",
@@ -90,6 +92,7 @@ fn cmdSpeak(allocator: std.mem.Allocator, args: []const [*:0]const u8) !u8 {
     var wav_path: ?[*:0]const u8 = null;
     var rate: i32 = 0;
     var volume: u16 = 100;
+    var force_ssml: bool = false;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -121,6 +124,8 @@ fn cmdSpeak(allocator: std.mem.Allocator, args: []const [*:0]const u8) !u8 {
                 printStderr("tonic: invalid --volume value\n");
                 return 2;
             };
+        } else if (std.mem.eql(u8, arg, "--ssml")) {
+            force_ssml = true;
         } else if (text == null) {
             text = arg;
         } else {
@@ -138,9 +143,13 @@ fn cmdSpeak(allocator: std.mem.Allocator, args: []const [*:0]const u8) !u8 {
         .rate = std.math.clamp(rate, -10, 10),
         .volume = std.math.clamp(volume, 0, 100),
     };
+    const use_ssml = force_ssml or tonic.tts.ssml.looksLikeXml(input);
 
     if (wav_path) |out_path| {
-        const pcm = try tonic.tts.synth.synthesizePcm16(allocator, input, cfg);
+        const pcm = if (use_ssml)
+            try tonic.tts.ssml.synthesizeSsmlPcm16(allocator, input, cfg)
+        else
+            try tonic.tts.synth.synthesizePcm16(allocator, input, cfg);
         defer allocator.free(pcm);
         const wav = try tonic.tts.synth.writeWav16(allocator, pcm, tonic.tts.synth.SAMPLE_RATE);
         defer allocator.free(wav);
@@ -168,16 +177,22 @@ fn cmdSpeak(allocator: std.mem.Allocator, args: []const [*:0]const u8) !u8 {
         return 0;
     }
 
-    // No --wav specified: try optional host speech-dispatcher bridge, else synthesize and report.
-    var hb = tonic.host.HostBridge.init();
-    defer hb.deinit();
+    // No --wav specified: try optional host speech-dispatcher bridge for plain text,
+    // else synthesize and report.
+    if (!use_ssml) {
+        var hb = tonic.host.HostBridge.init();
+        defer hb.deinit();
 
-    if (hb.speakViaHost(allocator, input, cfg)) {
-        printStdout("Spoken via host speech-dispatcher.\n");
-        return 0;
+        if (hb.speakViaHost(allocator, input, cfg)) {
+            printStdout("Spoken via host speech-dispatcher.\n");
+            return 0;
+        }
     }
 
-    const pcm = try tonic.tts.synth.synthesizePcm16(allocator, input, cfg);
+    const pcm = if (use_ssml)
+        try tonic.tts.ssml.synthesizeSsmlPcm16(allocator, input, cfg)
+    else
+        try tonic.tts.synth.synthesizePcm16(allocator, input, cfg);
     defer allocator.free(pcm);
     const dur_ms = (pcm.len * 1000) / tonic.tts.synth.SAMPLE_RATE;
     const summary = try std.fmt.allocPrint(
@@ -187,6 +202,163 @@ fn cmdSpeak(allocator: std.mem.Allocator, args: []const [*:0]const u8) !u8 {
     );
     defer allocator.free(summary);
     printStdout(summary);
+    return 0;
+}
+
+const DecodedWav = struct {
+    samples: []i16,
+    sample_rate: u32,
+};
+
+fn parseWav16(allocator: std.mem.Allocator, data: []const u8) !DecodedWav {
+    if (data.len < 44) return error.InvalidWav;
+    if (!std.mem.eql(u8, data[0..4], "RIFF") or !std.mem.eql(u8, data[8..12], "WAVE")) {
+        return error.InvalidWav;
+    }
+
+    var audio_fmt: u16 = 0;
+    var channels: u16 = 0;
+    var sample_rate: u32 = 0;
+    var bits_per_sample: u16 = 0;
+    var pcm_bytes: []const u8 = &.{};
+
+    var off: usize = 12;
+    while (off + 8 <= data.len) {
+        const chunk_id = data[off .. off + 4];
+        const chunk_size: usize = std.mem.readInt(u32, data[off + 4 ..][0..4], .little);
+        off += 8;
+        if (off + chunk_size > data.len) break;
+
+        if (std.mem.eql(u8, chunk_id, "fmt ") and chunk_size >= 16) {
+            audio_fmt = std.mem.readInt(u16, data[off..][0..2], .little);
+            channels = std.mem.readInt(u16, data[off + 2 ..][0..2], .little);
+            sample_rate = std.mem.readInt(u32, data[off + 4 ..][0..4], .little);
+            bits_per_sample = std.mem.readInt(u16, data[off + 14 ..][0..2], .little);
+        } else if (std.mem.eql(u8, chunk_id, "data")) {
+            pcm_bytes = data[off .. off + chunk_size];
+        }
+
+        off += chunk_size;
+        if ((chunk_size & 1) != 0 and off < data.len) off += 1; // RIFF word alignment
+    }
+
+    if (audio_fmt != 1 or bits_per_sample != 16 or channels == 0 or sample_rate == 0 or pcm_bytes.len < 2) {
+        return error.UnsupportedWavFormat;
+    }
+
+    const frame_bytes: usize = @as(usize, channels) * 2;
+    const num_frames = pcm_bytes.len / frame_bytes;
+    const samples = try allocator.alloc(i16, num_frames);
+    errdefer allocator.free(samples);
+
+    for (0..num_frames) |f| {
+        var acc: i32 = 0;
+        for (0..channels) |ch| {
+            const idx = f * frame_bytes + ch * 2;
+            acc += std.mem.readInt(i16, pcm_bytes[idx..][0..2], .little);
+        }
+        samples[f] = @intCast(@divTrunc(acc, @as(i32, channels)));
+    }
+
+    return .{
+        .samples = samples,
+        .sample_rate = sample_rate,
+    };
+}
+
+fn cmdRecognize(allocator: std.mem.Allocator, args: []const [*:0]const u8) !u8 {
+    var wav_path: ?[]const u8 = null;
+    var grammar_path: ?[]const u8 = null;
+    var extra_phrases: std.ArrayList([]const u8) = .empty;
+    defer extra_phrases.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = std.mem.span(args[i]);
+        if (std.mem.eql(u8, arg, "--grammar") or std.mem.eql(u8, arg, "-g")) {
+            if (i + 1 >= args.len) {
+                printStderr("tonic: --grammar requires a file path\n");
+                return 2;
+            }
+            i += 1;
+            grammar_path = std.mem.span(args[i]);
+        } else if (std.mem.eql(u8, arg, "--wav") or std.mem.eql(u8, arg, "-w")) {
+            if (i + 1 >= args.len) {
+                printStderr("tonic: --wav requires a WAV file path\n");
+                return 2;
+            }
+            i += 1;
+            wav_path = std.mem.span(args[i]);
+        } else if (std.mem.eql(u8, arg, "--phrase") or std.mem.eql(u8, arg, "-p")) {
+            if (i + 1 >= args.len) {
+                printStderr("tonic: --phrase requires a command phrase\n");
+                return 2;
+            }
+            i += 1;
+            try extra_phrases.append(allocator, std.mem.span(args[i]));
+        } else if (wav_path == null) {
+            wav_path = arg;
+        } else {
+            printStderr("tonic: unexpected argument in recognize\n");
+            return 2;
+        }
+    }
+
+    const input_wav = wav_path orelse {
+        printStderr("tonic: recognize requires an input 16-bit PCM WAV file\n");
+        return 2;
+    };
+    if (grammar_path == null and extra_phrases.items.len == 0) {
+        printStderr("tonic: recognize requires --grammar <file.xml> or at least one --phrase \"<cmd>\"\n");
+        return 2;
+    }
+
+    var reco = tonic.asr.grammar.GrammarRecognizer.init(allocator);
+    defer reco.deinit();
+
+    if (grammar_path) |gpath| {
+        const gbytes = tonic.sapi.winmm_audio.readFileAlloc(allocator, gpath, 2 * 1024 * 1024) catch {
+            printStderr("tonic: failed to read grammar file\n");
+            return 1;
+        };
+        defer allocator.free(gbytes);
+        _ = try reco.loadGrammar(gbytes, .{});
+    }
+
+    for (extra_phrases.items) |ph| {
+        _ = try reco.addPhrase(ph);
+    }
+
+    if (reco.rules.items.len == 0) {
+        printStderr("tonic: grammar contains zero active phrases\n");
+        return 1;
+    }
+
+    const wav_bytes = tonic.sapi.winmm_audio.readFileAlloc(allocator, input_wav, 32 * 1024 * 1024) catch {
+        printStderr("tonic: failed to read input WAV file\n");
+        return 1;
+    };
+    defer allocator.free(wav_bytes);
+
+    const decoded = parseWav16(allocator, wav_bytes) catch {
+        printStderr("tonic: input must be an uncompressed 16-bit PCM RIFF WAV file\n");
+        return 1;
+    };
+    defer allocator.free(decoded.samples);
+
+    const res = try reco.recognizePcm16(decoded.samples, decoded.sample_rate);
+    if (!res.matched) {
+        printStdout("No speech or grammar match detected.\n");
+        return 1;
+    }
+
+    const out = try std.fmt.allocPrint(
+        allocator,
+        "Matched: \"{s}\" (rule={s}, id={d}, confidence={d:.2}, dtw={d:.3}, rules={d})\n",
+        .{ res.phrase, res.rule_name, res.rule_id, res.confidence, res.dtw_distance, reco.rules.items.len },
+    );
+    defer allocator.free(out);
+    printStdout(out);
     return 0;
 }
 
@@ -205,6 +377,9 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (std.mem.eql(u8, sub, "speak")) {
         return cmdSpeak(allocator, argv[2..]);
+    }
+    if (std.mem.eql(u8, sub, "recognize")) {
+        return cmdRecognize(allocator, argv[2..]);
     }
     if (std.mem.eql(u8, sub, "--version") or std.mem.eql(u8, sub, "-v")) {
         const line = try std.fmt.allocPrint(allocator, "tonic {s}\n", .{tonic.VERSION});

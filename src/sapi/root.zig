@@ -7,6 +7,9 @@ const std = @import("std");
 const abi = @import("../com/abi.zig");
 
 pub const types = @import("types.zig");
+pub const winmm_audio = @import("winmm_audio.zig");
+pub const notify = @import("notify.zig");
+pub const result = @import("result.zig");
 pub const token = @import("token.zig");
 pub const voice = @import("voice.zig");
 pub const recognizer = @import("recognizer.zig");
@@ -111,6 +114,9 @@ pub fn getClassObject(rclsid: ?*const abi.Guid, riid: ?*const abi.Guid, ppv: ?*?
 
 test "SAPI COM ClassFactory instantiates all documented CLSIDs and tracks unload state" {
     _ = types;
+    _ = winmm_audio;
+    _ = notify;
+    _ = result;
     _ = token;
     _ = voice;
     _ = recognizer;

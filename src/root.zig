@@ -11,13 +11,16 @@ pub const com = @import("com/abi.zig");
 pub const tts = struct {
     pub const phonemes = @import("tts/phonemes.zig");
     pub const synth = @import("tts/synth.zig");
+    pub const ssml = @import("tts/ssml.zig");
 };
 pub const asr = struct {
     pub const mfcc = @import("asr/mfcc.zig");
+    pub const srgs = @import("asr/srgs.zig");
     pub const grammar = @import("asr/grammar.zig");
 };
 pub const host = @import("host/bridge.zig");
 pub const sapi = @import("sapi/root.zig");
+pub const game_fixes = @import("game_fixes.zig");
 
 pub const VERSION = "0.1.0-dev";
 pub const VERSION_Z: [*:0]const u8 = "0.1.0-dev";
@@ -77,10 +80,13 @@ test "Tonic core modules and C ABI round-trip" {
     _ = com;
     _ = tts.phonemes;
     _ = tts.synth;
+    _ = tts.ssml;
     _ = asr.mfcc;
+    _ = asr.srgs;
     _ = asr.grammar;
     _ = host;
     _ = sapi;
+    std.testing.refAllDecls(game_fixes);
 
     try std.testing.expectEqualStrings(VERSION, std.mem.span(tonic_version()));
     try std.testing.expectEqual(@as(u32, 22050), tonic_sample_rate());

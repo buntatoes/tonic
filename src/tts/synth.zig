@@ -21,6 +21,8 @@ pub const SynthConfig = struct {
     volume: u16 = 100,
     /// Base fundamental frequency F0 in Hz (default 125 Hz neutral adult voice).
     base_pitch_hz: f32 = 125.0,
+    /// Pitch multiplier for SSML / SAPI `<pitch>` and `<prosody pitch="...">` controls.
+    pitch_scale: f32 = 1.0,
 
     pub fn rateMultiplier(self: SynthConfig) f32 {
         const clamped: f32 = @floatFromInt(std.math.clamp(self.rate, -10, 10));
@@ -31,6 +33,11 @@ pub const SynthConfig = struct {
     pub fn volumeGain(self: SynthConfig) f32 {
         const clamped: f32 = @floatFromInt(std.math.clamp(self.volume, 0, 100));
         return clamped / 100.0;
+    }
+
+    pub fn effectivePitchHz(self: SynthConfig) f32 {
+        const scaled = self.base_pitch_hz * std.math.clamp(self.pitch_scale, 0.45, 2.5);
+        return std.math.clamp(scaled, 55.0, 420.0);
     }
 };
 
@@ -246,7 +253,7 @@ pub fn synthesizePhonemesF32(
             cur_noise += (seg_noise - cur_noise) * env_alpha;
 
             // Natural pitch contour: gentle declination across statements, rise on final 25% of questions.
-            var f0 = config.base_pitch_hz * (1.06 - 0.18 * global_t);
+            var f0 = config.effectivePitchHz() * (1.06 - 0.18 * global_t);
             if (is_question and global_t > 0.72) {
                 const qt = (global_t - 0.72) / 0.28;
                 f0 *= (1.0 + 0.32 * qt * qt);
