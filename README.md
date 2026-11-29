@@ -17,6 +17,9 @@
 
 ---
 
+> [!NOTE]
+> **Developer's Note:** I started this project simply because I enjoy building things—it was never intended for, nor expected to see, widespread adoption. I built it as a gamer as personal insurance in case Valve ever steps away from Proton or Linux gaming. Because Proton's GPL and licensing constraints are difficult to work around, this stack is meant to serve as a cleaner, faster alternative.
+
 ## Overview
 
 **Tonic** is a self-contained, patent-free speech engine written completely from scratch in **Zig** under the **Apache License 2.0 (Apache-2.0)**. It provides both a native Linux CLI/library (`tonic` and `libtonic.so`) and multi-architecture Windows PE **`sapi.dll`** binaries (`x86_64-windows`, `i386-windows`, and `aarch64-windows`) built to integrate directly into **Pisco** and **Vodka**.
