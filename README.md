@@ -17,9 +17,6 @@
 
 ---
 
-> [!NOTE]
-> **Developer's Note:** I started this project simply because I enjoy building things—it was never intended for, nor expected to see, widespread adoption. I built it as a gamer as personal insurance in case Valve ever steps away from Proton or Linux gaming. Because Proton's GPL and licensing constraints are difficult to work around, this stack is meant to serve as a cleaner, faster alternative.
-
 ## Overview
 
 **Tonic** is a self-contained, patent-free speech engine written completely from scratch in **Zig** under the **Apache License 2.0 (Apache-2.0)**. It provides both a native Linux CLI/library (`tonic` and `libtonic.so`) and multi-architecture Windows PE **`sapi.dll`** binaries (`x86_64-windows`, `i386-windows`, and `aarch64-windows`) built to integrate directly into **Pisco** and **Vodka**.
@@ -41,6 +38,7 @@ Tonic ships **zero GPLv3 dependencies** and **zero prebuilt binary blobs** — e
 | **Grammar ASR** | `src/asr/grammar.zig` | Finite-grammar command recognizer (`GrammarRecognizer`): builds multi-rate synthetic acoustic templates (or accepts user audio templates), runs adaptive noise-floor VAD, and scores incoming audio via Sakoe-Chiba banded DTW with confidence `[0.0, 1.0]`. |
 | **Linux Host Bridge** | `src/host/bridge.zig` | Optional runtime `dlopen` probe for host `libspeechd.so.2` (`speech-dispatcher`) when `TONIC_NO_HOST_SPEECH` is unset, falling back cleanly to Tonic's built-in formant synthesizer whenever unavailable. |
 | **SAPI 5 Frontend** | `src/sapi/` | Windows PE `sapi.dll` exporting `DllMain`, `DllGetClassObject`, `DllCanUnloadNow`, `DllRegisterServer`, and `DllUnregisterServer`, implementing `IClassFactory`, `ISpVoice` (with `SPF_ASYNC`, `WaitUntilDone`, `SPF_PURGEBEFORESPEAK`, `SPEI_WORD_BOUNDARY`, SSML, and dynamic `winmm.dll` playback), `ISpRecognizer` (with live `winmm.dll` 16 kHz capture + VAD loop and `EmulateRecognition`), `ISpRecoContext`, `ISpRecoGrammar`, `ISpRecoResult`, `ISpPhrase`, `ISpNotifySource` (Win32 events, window messages, callback functions/interfaces, and `ISpNotifySink`), and object tokens. |
+| **Per-Game Fixes** | `src/game_fixes.zig` | Compartmentalized per-executable compatibility flag registry so game-specific SAPI 5 workarounds never regress other titles. |
 
 ---
 
@@ -96,4 +94,9 @@ TONIC_NO_HOST_SPEECH=1 ./zig-out/bin/tonic speak "Hello from Tonic." --rate 2 --
 ## Licensing & Attribution
 
 - **Source Code (Apache-2.0)**: All source code in this repository is `Copyright (c) 2026 buntatoes` and licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE).
-- **Trademarks**: Windows and SAPI are trademarks or registered trademarks of Microsoft Corporation. Tonic is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Microsoft Corporation.
+- **Name & Logo (All Rights Reserved)**: The **Tonic** name, wordmark, and logo (`assets/tonic-logo.png`) are `Copyright (c) 2026 buntatoes. All rights reserved.` The Apache License 2.0 does not grant trademark rights to use the Tonic name or logo except as required for reasonable and customary attribution.
+
+## Trademarks & Non-Affiliation
+
+- Windows and SAPI are trademarks or registered trademarks of Microsoft Corporation. Steam, Steam Play, and Proton are trademarks or registered trademarks of Valve Corporation. All other trademarks and product names are the property of their respective owners.
+- Tonic is an independent open-source project by `buntatoes` and is not affiliated with, endorsed by, or sponsored by Microsoft Corporation or Valve Corporation.
