@@ -1,0 +1,8 @@
+.zig-cache/
+zig-out/
+*.wav
+*.o
+*.so
+*.dll
+*.a
+.DS_Store
