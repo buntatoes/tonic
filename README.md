@@ -19,7 +19,7 @@
 
 ## Overview
 
-**Tonic** is a self-contained, patent-free speech engine written completely from scratch in **Zig** under the **Apache License 2.0 (Apache-2.0)**. It provides both a native Linux CLI/library (`tonic` and `libtonic.so`) and multi-architecture Windows PE **`sapi.dll`** binaries (`x86_64-windows`, `i386-windows`, and `aarch64-windows`) built to integrate directly into **Pisco** and **Vodka**.
+**Tonic** is a self-contained, patent-free speech engine written completely from scratch in pure **Zig** (zero C/C++ source files) under the **Apache License 2.0 (Apache-2.0)**. Targeting **Linux `x86_64`**, it provides both a native Linux CLI/library (`tonic` and `libtonic.so`) and Windows PE **`sapi.dll`** binaries (`x86_64-windows` and `i386-windows` for Win64/WoW64) built to integrate directly into **Pisco** and **Vodka**.
 
 Tonic ships **zero GPLv3 dependencies** and **zero prebuilt binary blobs** — every component (text normalizer, grapheme-to-phoneme converter, Klatt-style formant synthesizer, SSML/SAPI XML prosody parser, Radix-2 FFT, Mel filterbank, 26-dim CMVN + Delta MFCC extractor, adaptive noise-floor VAD, multi-rate banded DTW recognizer, SRGS/SAPI XML grammar parser, dynamic WinMM audio plumbing, and SAPI 5 COM vtables) is authored directly in pure Zig.
 
@@ -61,7 +61,7 @@ cd tonic
 # Run full unit test suite across all modules
 zig build test --summary all
 
-# Build native Linux CLI, libtonic.so, and multi-arch Windows PE sapi.dll
+# Build native Linux CLI, libtonic.so, and Windows PE sapi.dll (x86_64, i386)
 zig build -Doptimize=ReleaseSafe
 ```
 
@@ -70,7 +70,6 @@ Installed build artifacts under `zig-out/`:
 - `zig-out/lib/libtonic.so` — Native Linux shared library
 - `zig-out/lib/tonic/x86_64-windows/sapi.dll` — 64-bit x86 Windows PE SAPI 5 DLL
 - `zig-out/lib/tonic/i386-windows/sapi.dll` — 32-bit x86 Windows PE SAPI 5 DLL
-- `zig-out/lib/tonic/aarch64-windows/sapi.dll` — 64-bit ARM Windows PE SAPI 5 DLL
 
 ### CLI Examples
 
