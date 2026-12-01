@@ -62,6 +62,7 @@ cd tonic
 zig build test --summary all
 
 # Build native Linux CLI, libtonic.so, and Windows PE sapi.dll (x86_64, i386)
+# Default x86_64 release builds target portable glibc 2.31 + x86_64_v2 (distro-agnostic Linux: Arch/Manjaro, Pop!_OS/Ubuntu, Debian, Fedora, openSUSE, standalone Solus; Intel 7000+ & AMD CPUs; override with -Dcpu=x86_64_v3 or -Dcpu=native)
 zig build -Doptimize=ReleaseSafe
 ```
 
