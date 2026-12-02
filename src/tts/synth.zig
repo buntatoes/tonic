@@ -10,6 +10,7 @@
 const std = @import("std");
 const phonemes = @import("phonemes.zig");
 
+// Pure-Zig Klatt formant synthesis: three cascaded biquad resonators and a glottal pulse train doing their damndest not to sound like a haunted toaster gargling gravel.
 pub const SAMPLE_RATE: u32 = 22050;
 pub const SAMPLE_RATE_F32: f32 = 22050.0;
 

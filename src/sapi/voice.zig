@@ -20,6 +20,7 @@ const win_cc = abi.win_cc;
 const HResult = abi.HResult;
 
 /// Exact SAPI 5 ISpVoice vtable layout (inherits ISpEventSource -> ISpNotifySource -> IUnknown).
+// Twenty-something COM vtable slots just to make a computer say "hello" — Microsoft really looked at text-to-speech in 1998 and said "fuck it, let's build a cathedral of pointers."
 pub const ISpVoiceVtbl = extern struct {
     // IUnknown (0..2)
     QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,

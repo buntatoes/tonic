@@ -17,6 +17,7 @@
 const std = @import("std");
 
 /// ARPAbet-style phoneme inventory for formant synthesis.
+// English spelling is three drunk languages stacked in a trench coat throwing vowels out a moving van, so this G2P table earns every goddamn grey hair it has.
 pub const Phoneme = enum(u8) {
     // Silence / prosodic pauses
     SIL,

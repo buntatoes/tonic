@@ -11,6 +11,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const synth = @import("../tts/synth.zig");
 
+// Probe libspeechd.so.2 lazily with dlopen and zero linked GPLv3 baggage — if the host daemon isn't home, drop straight back to our built-in synth without crying about it.
 pub const BackendKind = enum {
     host_speechd,
     builtin_formant,

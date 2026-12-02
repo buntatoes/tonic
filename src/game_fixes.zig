@@ -1,70 +1,112 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Tonic Per-Game Compatibility Fix Registry (game_fixes.zig).
+// Tonic 3-Tier Layered Speech Router (`Game -> Engine -> Core`).
 //
-// Architecture rule:
-// - Universal SAPI 5 / TTS / ASR / audio ABI fixes belong in their respective
-//   core subsystems so every title benefits.
-// - Game-specific quirks or workarounds MUST be isolated in this file under a
-//   clearly labeled `// Game specific fixes for <Game Name>` section and gated
-//   strictly by executable basename so they never regress other titles.
+// Architecture:
+// - Tier 1 (Universal Core): Standard SAPI 5 / TTS / ASR ABI with concrete `CorePolicy` defaults.
+// - Tier 2 (Engine Modules): Shared engine policies under `engines/*.zig`.
+// - Tier 3 (Per-Game Modules): Isolated files under `games/g<appid>_<slug>.zig`.
 
 const std = @import("std");
-
-pub const GameFixFlags = struct {
-    /// Force synchronous SAPI Speak completion if a title polls without draining notifications.
-    force_sync_speak: bool = false,
-    /// Prefer conservative speech recognition confidence threshold for older SAPI 5 titles.
-    relaxed_asr_threshold: bool = false,
-};
+pub const games = @import("games/registry.zig");
+pub const engines = @import("engines/registry.zig");
+pub const GameStatus = games.types.GameStatus;
+pub const EngineKind = games.types.EngineKind;
+pub const CorePolicy = games.types.CorePolicy;
+pub const PolicyOverrides = games.types.PolicyOverrides;
+pub const GameFixFlags = games.types.GameFixFlags;
+pub const EngineProfile = games.types.EngineProfile;
+pub const GameProfile = games.types.GameProfile;
 
 var g_active_exe_buf: [256]u8 = @splat(0);
 var g_active_exe_len: usize = 0;
-var g_active_flags: GameFixFlags = .{};
+var g_active_appid_buf: [64]u8 = @splat(0);
+var g_active_appid_len: usize = 0;
+var g_active_profile: GameProfile = .{};
+var g_active_engine: EngineProfile = .{};
+var g_resolved_policy: CorePolicy = .{};
 
-pub fn setActiveExecutable(path_or_name: []const u8) void {
+pub fn resolvePolicy(engine_prof: EngineProfile, game_prof: GameProfile) CorePolicy {
+    const base = CorePolicy{};
+    return base.apply(engine_prof.overrides).apply(game_prof.overrides);
+}
+
+pub fn bindProfile(profile: GameProfile) void {
+    g_active_profile = profile;
+    g_active_engine = engines.resolve(profile.engine);
+    g_resolved_policy = resolvePolicy(g_active_engine, profile);
+}
+
+pub fn setActiveProcessWithEngine(appid: []const u8, path_or_name: []const u8, engine_hint: []const u8) void {
     const base = if (std.mem.lastIndexOfAny(u8, path_or_name, "/\\")) |sep|
         path_or_name[sep + 1 ..]
     else
         path_or_name;
     const n = @min(base.len, g_active_exe_buf.len - 1);
-    @memcpy(g_active_exe_buf[0..n], base[0..n]);
+    if (n > 0) @memcpy(g_active_exe_buf[0..n], base[0..n]);
     g_active_exe_buf[n] = 0;
     g_active_exe_len = n;
-    g_active_flags = resolveFixesForExecutable(g_active_exe_buf[0..n]);
+
+    const an = @min(appid.len, g_active_appid_buf.len - 1);
+    if (an > 0) @memcpy(g_active_appid_buf[0..an], appid[0..an]);
+    g_active_appid_buf[an] = 0;
+    g_active_appid_len = an;
+
+    var prof = games.resolve(g_active_appid_buf[0..an], g_active_exe_buf[0..n]);
+    if (prof.name.len == 0 and engine_hint.len > 0) {
+        prof.engine = engines.parseSlug(engine_hint);
+    }
+    bindProfile(prof);
+}
+
+pub fn setActiveExecutable(path_or_name: []const u8) void {
+    setActiveProcessWithEngine("", path_or_name, "");
 }
 
 pub fn activeExecutable() []const u8 {
     return g_active_exe_buf[0..g_active_exe_len];
 }
 
-pub fn activeFlags() GameFixFlags {
-    return g_active_flags;
+pub fn activeProfile() GameProfile {
+    return g_active_profile;
 }
 
-/// Resolves per-game speech/SAPI workaround flags strictly for the matched executable basename.
-/// Keep each title's workarounds in its own labeled section below.
-pub fn resolveFixesForExecutable(exe_basename: []const u8) GameFixFlags {
-    var flags = GameFixFlags{};
-
-    // =========================================================================
-    // Game specific fixes for 9 Kings
-    // =========================================================================
-    // Currently 0 game-specific workarounds required.
-    if (std.ascii.eqlIgnoreCase(exe_basename, "9Kings.exe")) {
-        _ = &flags;
-    }
-
-    return flags;
+pub fn activeEngine() EngineProfile {
+    return g_active_engine;
 }
 
-test "tonic game_fixes isolates flags by executable basename" {
-    setActiveExecutable("C:\\Games\\9 Kings\\9Kings.exe");
+pub fn activePolicy() CorePolicy {
+    return g_resolved_policy;
+}
+
+pub fn activeFlags() CorePolicy {
+    return g_resolved_policy;
+}
+
+pub fn resolveFixesForExecutable(exe_basename: []const u8) CorePolicy {
+    const prof = games.resolve("", exe_basename);
+    return resolvePolicy(engines.resolve(prof.engine), prof);
+}
+
+test "tonic game_fixes enforces Core -> Engine -> Game policy inheritance and zero bleed" {
+    setActiveProcessWithEngine("2784470", "C:\\Games\\9 Kings\\9Kings.exe", "");
     try std.testing.expectEqualStrings("9Kings.exe", activeExecutable());
-    const f = activeFlags();
-    try std.testing.expect(!f.force_sync_speak);
-    try std.testing.expect(!f.relaxed_asr_threshold);
+    try std.testing.expectEqual(EngineKind.unity, activeProfile().engine);
+    try std.testing.expect(!activePolicy().force_sync_speak);
+    try std.testing.expect(!activePolicy().relaxed_asr_threshold);
+
+    bindProfile(.{
+        .appid = "9999998",
+        .name = "SyntheticSpeechTitle",
+        .engine = .ue4,
+        .overrides = .{ .force_sync_speak = true },
+    });
+    try std.testing.expect(activePolicy().force_sync_speak);
+
+    setActiveProcessWithEngine("548430", "FSD-Win64-Shipping.exe", "");
+    try std.testing.expectEqual(EngineKind.ue4, activeEngine().kind);
+    try std.testing.expect(!activePolicy().force_sync_speak);
 
     const other = resolveFixesForExecutable("OtherTitle.exe");
     try std.testing.expect(!other.force_sync_speak);

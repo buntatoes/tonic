@@ -12,6 +12,7 @@
 
 const std = @import("std");
 
+// 26-band Mel filterbank + DCT-II + CMVN + Delta features: beating raw microphone PCM with Fourier math until human swearing turns into clean 26-dimensional vectors.
 pub const NUM_MEL_FILTERS: usize = 26;
 pub const NUM_MFCC: usize = 13;
 pub const NUM_FEATURES: usize = NUM_MFCC * 2; // 13 static + 13 delta

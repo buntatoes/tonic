@@ -20,6 +20,7 @@ const synth = @import("../tts/synth.zig");
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
 
+// Live microphone capture piped straight into SAPI 5 grammar matching — now players can yell absolute nonsense at virtual ghosts without Windows speech bloatware shitting the bed.
 pub const MAX_CTX_EVENTS: usize = 32;
 pub const MAX_CTX_GRAMMARS: usize = 16;
 pub const MAX_RECO_CONTEXTS: usize = 16;
