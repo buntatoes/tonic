@@ -1,0 +1,8 @@
+name "tonic"
+description "From-scratch Apache-2.0 speech synthesis (TTS), MFCC/DTW ASR, and SAPI 5 COM frontend prototype in D"
+authors "buntatoes"
+license "Apache-2.0"
+targetType "library"
+sourcePaths "src"
+importPaths "src"
+dflags "-betterC"

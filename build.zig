@@ -16,13 +16,54 @@ fn applyPortableX86Baseline(query: std.Target.Query) std.Target.Query {
 const WinArch = struct {
     key: []const u8,
     arch: std.Target.Cpu.Arch,
+    triple: []const u8,
     dir: []const u8,
+    entry: []const u8,
 };
 
 const win_arches = [_]WinArch{
-    .{ .key = "x86_64", .arch = .x86_64, .dir = "x86_64-windows" },
-    .{ .key = "i386", .arch = .x86, .dir = "i386-windows" },
-    .{ .key = "aarch64", .arch = .aarch64, .dir = "aarch64-windows" },
+    .{ .key = "x86_64", .arch = .x86_64, .triple = "x86_64-pc-windows-gnu", .dir = "x86_64-windows", .entry = "--entry=DllMain" },
+    .{ .key = "i386", .arch = .x86, .triple = "i386-pc-windows-gnu", .dir = "i386-windows", .entry = "--entry=DllMain@12" },
+    .{ .key = "aarch64", .arch = .aarch64, .triple = "aarch64-pc-windows-gnu", .dir = "aarch64-windows", .entry = "--entry=DllMain" },
+};
+
+const core_sources = [_][]const u8{
+    "src/tonic/com/abi.d",
+    "src/tonic/tts/phonemes.d",
+    "src/tonic/tts/synth.d",
+    "src/tonic/tts/ssml.d",
+    "src/tonic/asr/mfcc.d",
+    "src/tonic/asr/srgs.d",
+    "src/tonic/asr/grammar.d",
+    "src/tonic/host/bridge.d",
+    "src/tonic/game_fixes.d",
+    "src/tonic/sapi/state.d",
+    "src/tonic/sapi/winmm.d",
+    "src/tonic/sapi/notify.d",
+    "src/tonic/sapi/token.d",
+    "src/tonic/sapi/result.d",
+    "src/tonic/sapi/recognizer.d",
+    "src/tonic/sapi/voice.d",
+    "src/tonic/root.d",
+};
+
+const sapi_sources = [_][]const u8{
+    "src/tonic/com/abi.d",
+    "src/tonic/tts/phonemes.d",
+    "src/tonic/tts/synth.d",
+    "src/tonic/tts/ssml.d",
+    "src/tonic/asr/mfcc.d",
+    "src/tonic/asr/srgs.d",
+    "src/tonic/asr/grammar.d",
+    "src/tonic/host/bridge.d",
+    "src/tonic/sapi/state.d",
+    "src/tonic/sapi/winmm.d",
+    "src/tonic/sapi/notify.d",
+    "src/tonic/sapi/token.d",
+    "src/tonic/sapi/result.d",
+    "src/tonic/sapi/recognizer.d",
+    "src/tonic/sapi/voice.d",
+    "src/tonic/sapi/dllmain.d",
 };
 
 fn archRequested(filter: []const u8, key: []const u8) bool {
@@ -34,6 +75,40 @@ fn archRequested(filter: []const u8, key: []const u8) bool {
     return false;
 }
 
+fn resolveLdc2(b: *std.Build, override: ?[]const u8) []const u8 {
+    if (override) |p| return p;
+    if (b.graph.environ_map.get("LDC2")) |v| {
+        if (v.len > 0) return v;
+    }
+    return b.findProgram(.{ .names = &.{"ldc2"} }) orelse "ldc2";
+}
+
+fn compileDObject(
+    b: *std.Build,
+    ldc2: []const u8,
+    src_path: []const u8,
+    triple: []const u8,
+    pic: bool,
+    release_halt: bool,
+    cpu_flag: ?[]const u8,
+) std.Build.LazyPath {
+    const cmd = b.addSystemCommand(&.{ ldc2, "-betterC", "-O2", "-Isrc" });
+    if (release_halt) {
+        cmd.addArgs(&.{ "-release", "-checkaction=halt" });
+    }
+    if (pic) cmd.addArg("-relocation-model=pic");
+    cmd.addArg(b.fmt("-mtriple={s}", .{triple}));
+    if (cpu_flag) |cf| cmd.addArg(cf);
+    cmd.addArgs(&.{ "-c", src_path, "-of" });
+    const stem = std.fs.path.stem(src_path);
+    const out_obj = cmd.addOutputFileArg(b.fmt("{s}_{s}.o", .{ stem, triple }));
+    cmd.setCwd(b.path("."));
+    for (core_sources) |dep| cmd.addFileInput(b.path(dep));
+    cmd.addFileInput(b.path("src/tonic/sapi/dllmain.d"));
+    cmd.addFileInput(b.path("src/tonic/cli/main.d"));
+    return out_obj;
+}
+
 pub fn build(b: *std.Build) void {
     const target_query = applyPortableX86Baseline(b.standardTargetOptionsQueryOnly(.{}));
     const default_target = b.resolveTargetQuery(target_query);
@@ -41,8 +116,11 @@ pub fn build(b: *std.Build) void {
     const glibc_compat = b.option(bool, "glibc-compat", "Target glibc 2.31 for broad Linux compatibility (default: true in Release builds)") orelse (optimize != .debug);
     const with_pe_dlls = b.option(bool, "pe-dlls", "Build multi-arch Windows PE sapi.dll (default: true)") orelse true;
     const pe_archs = b.option([]const u8, "pe-archs", "Comma-separated Windows PE architectures: x86_64,i386,aarch64 (default: all)") orelse "all";
+    const ldc2_override = b.option([]const u8, "ldc2-bin", "Path to LDC2 compiler binary");
 
-    const target = if (glibc_compat and default_target.result.os.tag == .linux and default_target.result.abi.isGnu()) blk: {
+    const ldc2 = resolveLdc2(b, ldc2_override);
+
+    const eff_target = if (glibc_compat and default_target.result.os.tag == .linux and default_target.result.abi.isGnu()) blk: {
         var compat_query = target_query;
         compat_query.cpu_arch = default_target.result.cpu.arch;
         compat_query.os_tag = .linux;
@@ -51,33 +129,47 @@ pub fn build(b: *std.Build) void {
         break :blk b.resolveTargetQuery(compat_query);
     } else default_target;
 
-    // Native host core module (links libc on Linux so optional dlopen speechd bridge works).
-    const host_link_libc = (target.result.os.tag == .linux);
-    const tonic_mod = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = host_link_libc,
-        .strip = (optimize != .debug),
-    });
+    const host_triple: []const u8 = switch (eff_target.result.cpu.arch) {
+        .aarch64 => "aarch64-unknown-linux-gnu",
+        .x86 => "i386-unknown-linux-gnu",
+        else => "x86_64-unknown-linux-gnu",
+    };
+    const host_cpu_flag: ?[]const u8 = if (eff_target.result.cpu.arch == .x86_64) "-mattr=+sse2" else null;
 
-    // Native shared library (libtonic.so on Linux).
-    const shared_lib = b.addLibrary(.{
-        .name = "tonic",
-        .root_module = tonic_mod,
-        .linkage = .dynamic,
-    });
-    b.installArtifact(shared_lib);
-
-    // Native CLI executable (`tonic`).
-    const cli_mod = b.createModule(.{
-        .root_source_file = b.path("src/cli/main.zig"),
-        .target = target,
+    // Native shared library (libtonic.so)
+    const tonic_so_mod = b.createModule(.{
+        .target = eff_target,
         .optimize = optimize,
         .link_libc = true,
         .strip = (optimize != .debug),
     });
-    cli_mod.addImport("tonic", tonic_mod);
+    for (core_sources) |src| {
+        const obj = compileDObject(b, ldc2, src, host_triple, true, false, host_cpu_flag);
+        tonic_so_mod.addObjectFile(obj);
+    }
+    tonic_so_mod.linkSystemLibrary("m", .{});
+    if (eff_target.result.os.tag == .linux) tonic_so_mod.linkSystemLibrary("dl", .{});
+
+    const shared_lib = b.addLibrary(.{
+        .name = "tonic",
+        .root_module = tonic_so_mod,
+        .linkage = .dynamic,
+    });
+    b.installArtifact(shared_lib);
+
+    // Native CLI executable (`tonic`)
+    const cli_mod = b.createModule(.{
+        .target = eff_target,
+        .optimize = optimize,
+        .link_libc = true,
+        .strip = (optimize != .debug),
+    });
+    for (core_sources) |src| {
+        cli_mod.addObjectFile(compileDObject(b, ldc2, src, host_triple, false, false, host_cpu_flag));
+    }
+    cli_mod.addObjectFile(compileDObject(b, ldc2, "src/tonic/cli/main.d", host_triple, false, false, host_cpu_flag));
+    cli_mod.linkSystemLibrary("m", .{});
+    if (eff_target.result.os.tag == .linux) cli_mod.linkSystemLibrary("dl", .{});
 
     const cli_exe = b.addExecutable(.{
         .name = "tonic",
@@ -85,65 +177,65 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(cli_exe);
 
-    // Unit test suite covering all modules (COM ABI, G2P, formant synth, MFCC/FFT, DTW ASR, host bridge, SAPI 5).
-    const test_step = b.step("test", "Run Tonic host unit tests");
-    const unit_tests = b.addTest(.{ .root_module = tonic_mod });
-    test_step.dependOn(&b.addRunArtifact(unit_tests).step);
-
-    // Multi-architecture Windows PE sapi.dll cross-compilation (x86_64, i386, aarch64).
+    // Multi-architecture Windows PE sapi.dll cross-compilation (x86_64, i386, aarch64)
     if (with_pe_dlls) {
         for (win_arches) |wa| {
             if (!archRequested(pe_archs, wa.key)) continue;
 
-            const win_query: std.Target.Query = if (wa.arch == .x86_64)
-                if (target.result.cpu.arch == .x86_64) .{
-                    .cpu_arch = .x86_64,
-                    .cpu_model = target_query.cpu_model,
-                    .cpu_features_add = target_query.cpu_features_add,
-                    .cpu_features_sub = target_query.cpu_features_sub,
-                    .os_tag = .windows,
-                    .abi = .gnu,
-                } else .{
-                    .cpu_arch = .x86_64,
-                    .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v2 },
-                    .os_tag = .windows,
-                    .abi = .gnu,
-                }
-            else .{
-                .cpu_arch = wa.arch,
-                .os_tag = .windows,
-                .abi = .gnu,
+            const zig_triple: []const u8 = switch (wa.arch) {
+                .x86_64 => "x86_64-windows-gnu",
+                .x86 => "x86-windows-gnu",
+                .aarch64 => "aarch64-windows-gnu",
+                else => unreachable,
             };
-            const win_target = b.resolveTargetQuery(win_query);
 
-            const core_mod = b.createModule(.{
-                .root_source_file = b.path("src/root.zig"),
-                .target = win_target,
-                .optimize = optimize,
-                .link_libc = false,
+            const link_cmd = b.addSystemCommand(&.{
+                b.graph.zig_exe,
+                "cc",
+                "-target",
+                zig_triple,
+                "-shared",
+                "-s",
             });
-
-            const dll_mod = b.createModule(.{
-                .root_source_file = b.path("src/sapi/dllmain.zig"),
-                .target = win_target,
-                .optimize = optimize,
-                .link_libc = false,
-                .strip = (optimize != .debug),
-            });
-            dll_mod.addImport("tonic_core", core_mod);
-
-            const dll = b.addLibrary(.{
-                .name = "sapi",
-                .linkage = .dynamic,
-                .root_module = dll_mod,
-            });
+            for (sapi_sources) |src| {
+                const win_obj = compileDObject(b, ldc2, src, wa.triple, false, true, null);
+                link_cmd.addFileArg(win_obj);
+            }
+            link_cmd.addFileArg(b.path("src/tonic/sapi/sapi.def"));
+            link_cmd.addArg(b.fmt("-Wl,{s}", .{wa.entry}));
+            link_cmd.addArg("-o");
+            const dll_bin = link_cmd.addOutputFileArg("sapi.dll");
 
             const inst = b.addInstallFileWithDir(
-                dll.getEmittedBin(),
+                dll_bin,
                 .{ .custom = b.fmt("lib/tonic/{s}", .{wa.dir}) },
                 "sapi.dll",
             );
             b.getInstallStep().dependOn(&inst.step);
         }
     }
+
+    // Unit + C-ABI test suite
+    const test_step = b.step("test", "Run Tonic D unit tests and C-ABI parity checks");
+    const unit_cmd = b.addSystemCommand(&.{ ldc2, "-unittest", "-main", "-Isrc" });
+    for (core_sources) |src| unit_cmd.addFileArg(b.path(src));
+    unit_cmd.addArg("-of");
+    const unit_bin = unit_cmd.addOutputFileArg("tonic_unit_tests");
+    unit_cmd.setCwd(b.path("."));
+    const run_units = std.Build.Step.Run.create(b, "run tonic unit tests");
+    run_units.addFileArg(unit_bin);
+    test_step.dependOn(&run_units.step);
+
+    const c_test_mod = b.createModule(.{
+        .target = eff_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    c_test_mod.addCSourceFile(.{ .file = b.path("tests/c_abi_test.c"), .flags = &.{} });
+    c_test_mod.linkLibrary(shared_lib);
+    const c_test_exe = b.addExecutable(.{
+        .name = "tonic-c-abi-test",
+        .root_module = c_test_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(c_test_exe).step);
 }

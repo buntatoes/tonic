@@ -1,0 +1,6 @@
+LIBRARY sapi
+EXPORTS
+    DllGetClassObject
+    DllCanUnloadNow
+    DllRegisterServer
+    DllUnregisterServer

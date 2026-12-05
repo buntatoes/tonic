@@ -1,8 +1,11 @@
 .zig-cache/
 zig-out/
-*.wav
+.dub/
+build/
+d-out/
 *.o
+*.obj
 *.so
 *.dll
-*.a
-.DS_Store
+*.lib
+*.wav
