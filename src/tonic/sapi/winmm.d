@@ -20,6 +20,7 @@ enum uint WHDR_DONE = 0x0000_0001;
 enum uint MMSYSERR_NOERROR = 0;
 enum uint WAIT_OBJECT_0 = 0x0000_0000;
 enum uint WAVE_OUT_SAMPLE_RATE = 22050;
+enum uint WAVE_IN_SAMPLE_RATE = 16000;
 
 struct WAVEHDR {
     ubyte* lpData = null;
@@ -68,6 +69,9 @@ version (Windows) {
         alias FnWaveOutWrite = uint function(void* hwo, WAVEHDR* pwh, uint cbwh);
         alias FnWaveOutUnprepare = uint function(void* hwo, WAVEHDR* pwh, uint cbwh);
         alias FnWaveOutOp = uint function(void* hwo);
+        alias FnWaveInOpen = uint function(void** phwi, uint uDeviceID, const WAVEFORMATEX* pwfx, size_t dwCallback, size_t dwInstance, uint fdwOpen);
+        alias FnWaveInHdr = uint function(void* hwi, WAVEHDR* pwh, uint cbwh);
+        alias FnWaveInOp = uint function(void* hwi);
     }
 
     private __gshared FnCoTaskMemAlloc g_coAlloc = null;
@@ -81,6 +85,14 @@ version (Windows) {
     private __gshared FnWaveOutOp g_woRestart = null;
     private __gshared FnWaveOutOp g_woReset = null;
     private __gshared FnWaveOutOp g_woClose = null;
+    private __gshared FnWaveInOpen g_wiOpen = null;
+    private __gshared FnWaveInHdr g_wiPrep = null;
+    private __gshared FnWaveInHdr g_wiAddBuf = null;
+    private __gshared FnWaveInHdr g_wiUnprep = null;
+    private __gshared FnWaveInOp g_wiStart = null;
+    private __gshared FnWaveInOp g_wiStop = null;
+    private __gshared FnWaveInOp g_wiReset = null;
+    private __gshared FnWaveInOp g_wiClose = null;
     private shared uint g_winLoaded = 0;
 
     private void ensureWinApis() @nogc nothrow {
@@ -102,6 +114,14 @@ version (Windows) {
                 g_woRestart = cast(FnWaveOutOp) GetProcAddress(wm, "waveOutRestart");
                 g_woReset = cast(FnWaveOutOp) GetProcAddress(wm, "waveOutReset");
                 g_woClose = cast(FnWaveOutOp) GetProcAddress(wm, "waveOutClose");
+                g_wiOpen = cast(FnWaveInOpen) GetProcAddress(wm, "waveInOpen");
+                g_wiPrep = cast(FnWaveInHdr) GetProcAddress(wm, "waveInPrepareHeader");
+                g_wiAddBuf = cast(FnWaveInHdr) GetProcAddress(wm, "waveInAddBuffer");
+                g_wiUnprep = cast(FnWaveInHdr) GetProcAddress(wm, "waveInUnprepareHeader");
+                g_wiStart = cast(FnWaveInOp) GetProcAddress(wm, "waveInStart");
+                g_wiStop = cast(FnWaveInOp) GetProcAddress(wm, "waveInStop");
+                g_wiReset = cast(FnWaveInOp) GetProcAddress(wm, "waveInReset");
+                g_wiClose = cast(FnWaveInOp) GetProcAddress(wm, "waveInClose");
             }
             atomicStore(g_winLoaded, 2u);
         } else {
@@ -410,6 +430,107 @@ struct WaveOutPlayer {
             }
         }
         doneEv.deinit();
+        isOpen = 0;
+    }
+}
+
+/// 16 kHz mono PCM microphone capture wrapper via winmm.dll `waveIn*` on Windows PE.
+struct WaveInCapture {
+    enum size_t BUF_COUNT = 2;
+    enum size_t CHUNK_SAMPLES = 1600; // 100 ms at 16 kHz
+
+    void* hwi = null;
+    WinEvent dataEv;
+    WAVEHDR[BUF_COUNT] hdrs;
+    short[CHUNK_SAMPLES][BUF_COUNT] bufs;
+    uint isOpen = 0;
+    uint isRunning = 0;
+
+    bool start() @nogc nothrow {
+        if (isRunning != 0) return true;
+        version (Windows) {
+            ensureWinApis();
+            if (g_wiOpen is null || g_wiPrep is null || g_wiAddBuf is null || g_wiStart is null) return false;
+            if (!dataEv.init(false, false)) return false;
+
+            WAVEFORMATEX wf;
+            wf.wFormatTag = 1;
+            wf.nChannels = 1;
+            wf.nSamplesPerSec = WAVE_IN_SAMPLE_RATE;
+            wf.nAvgBytesPerSec = WAVE_IN_SAMPLE_RATE * 2;
+            wf.nBlockAlign = 2;
+            wf.wBitsPerSample = 16;
+
+            void* handleOut = null;
+            if (g_wiOpen(&handleOut, WAVE_MAPPER, &wf, cast(size_t) dataEv.handle(), 0, CALLBACK_EVENT) != MMSYSERR_NOERROR || handleOut is null) {
+                dataEv.deinit();
+                return false;
+            }
+            hwi = handleOut;
+            isOpen = 1;
+
+            for (size_t i = 0; i < BUF_COUNT; i++) {
+                hdrs[i] = WAVEHDR.init;
+                hdrs[i].lpData = cast(ubyte*) bufs[i].ptr;
+                hdrs[i].dwBufferLength = cast(uint)(CHUNK_SAMPLES * short.sizeof);
+                if (g_wiPrep(hwi, &hdrs[i], WAVEHDR.sizeof) != MMSYSERR_NOERROR ||
+                    g_wiAddBuf(hwi, &hdrs[i], WAVEHDR.sizeof) != MMSYSERR_NOERROR) {
+                    stop();
+                    return false;
+                }
+            }
+            if (g_wiStart(hwi) != MMSYSERR_NOERROR) {
+                stop();
+                return false;
+            }
+            isRunning = 1;
+            return true;
+        } else {
+            isOpen = 1;
+            isRunning = 1;
+            return true;
+        }
+    }
+
+    /// Reads the next completed 100 ms 16 kHz PCM chunk into `outBuf`, returning sample count.
+    size_t readChunk(short* outBuf, size_t maxSamples, uint timeoutMs) @nogc nothrow {
+        if (isRunning == 0 || outBuf is null || maxSamples == 0) return 0;
+        version (Windows) {
+            if (hwi is null || g_wiAddBuf is null) return 0;
+            dataEv.wait(timeoutMs);
+            for (size_t i = 0; i < BUF_COUNT; i++) {
+                if ((hdrs[i].dwFlags & WHDR_DONE) != 0) {
+                    const size_t gotSamples = hdrs[i].dwBytesRecorded / short.sizeof;
+                    const size_t copyCount = (gotSamples < maxSamples) ? gotSamples : maxSamples;
+                    if (copyCount > 0) memcpy(outBuf, bufs[i].ptr, copyCount * short.sizeof);
+                    hdrs[i].dwBytesRecorded = 0;
+                    hdrs[i].dwFlags &= ~WHDR_DONE;
+                    g_wiAddBuf(hwi, &hdrs[i], WAVEHDR.sizeof);
+                    return copyCount;
+                }
+            }
+            return 0;
+        } else {
+            return 0;
+        }
+    }
+
+    void stop() @nogc nothrow {
+        version (Windows) {
+            if (isOpen != 0 && hwi !is null) {
+                if (g_wiStop !is null) g_wiStop(hwi);
+                if (g_wiReset !is null) g_wiReset(hwi);
+                if (g_wiUnprep !is null) {
+                    for (size_t i = 0; i < BUF_COUNT; i++) {
+                        g_wiUnprep(hwi, &hdrs[i], WAVEHDR.sizeof);
+                    }
+                }
+                if (g_wiClose !is null) g_wiClose(hwi);
+                hwi = null;
+            }
+        }
+        dataEv.deinit();
+        isRunning = 0;
         isOpen = 0;
     }
 }

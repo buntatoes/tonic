@@ -5,7 +5,9 @@
 
 module tonic.sapi.recognizer;
 
-import core.stdc.stdlib : calloc, free;
+import core.atomic : atomicLoad, atomicStore, cas;
+import core.stdc.stdlib : calloc, malloc, free;
+import core.stdc.string : memcpy;
 import tonic.com.abi;
 import tonic.asr.srgs;
 import tonic.asr.grammar;
@@ -44,6 +46,7 @@ struct SpRecoContext {
     EventQueue events;
     SPCONTEXTSTATE state = SPCONTEXTSTATE.SPCS_ENABLED;
     uint maxAlternates = 1;
+    SpRecoGrammar* activeGrammar = null;
 
     static SpRecoContext* create(void* reco) @nogc nothrow {
         auto self = cast(SpRecoContext*) calloc(1, SpRecoContext.sizeof);
@@ -74,6 +77,9 @@ struct SpRecognizer {
     bool sharedInstance = false;
     SPRECOSTATE recoState = SPRECOSTATE.SPRST_ACTIVE;
     SpRecoContext* lastContext = null;
+    WaveInCapture capture;
+    shared uint captureStop = 0;
+    shared uint captureThreadActive = 0;
 
     static SpRecognizer* create(bool isShared) @nogc nothrow {
         auto self = cast(SpRecognizer*) calloc(1, SpRecognizer.sizeof);
@@ -84,6 +90,91 @@ struct SpRecognizer {
         objectCreated();
         return self;
     }
+
+    void startCaptureIfNeeded() @nogc nothrow {
+        version (Windows) {
+            if (!cas(&captureThreadActive, 0u, 1u)) return;
+            atomicStore(captureStop, 0u);
+            refs.addRef();
+            if (!spawnThread(&captureWorker, &this)) {
+                refs.release();
+                atomicStore(captureThreadActive, 0u);
+            }
+        }
+    }
+
+    void stopCapture() @nogc nothrow {
+        atomicStore(captureStop, 1u);
+        capture.stop();
+    }
+}
+
+private extern (Windows) @nogc nothrow uint captureWorker(void* param) {
+    auto self = cast(SpRecognizer*) param;
+    if (self is null) return 0;
+    scope (exit) {
+        self.capture.stop();
+        atomicStore(self.captureThreadActive, 0u);
+        self.lpVtbl.Release(self);
+    }
+
+    if (!self.capture.start()) return 0;
+
+    enum size_t MAX_UTT_SAMPLES = WAVE_IN_SAMPLE_RATE * 3;
+    auto utt = cast(short*) malloc(MAX_UTT_SAMPLES * short.sizeof);
+    if (utt is null) return 0;
+    scope (exit) free(utt);
+
+    short[WaveInCapture.CHUNK_SAMPLES] chunk;
+    size_t uttLen = 0;
+    bool inSpeech = false;
+    uint silenceChunks = 0;
+    float noiseFloor = 300.0f;
+
+    while (atomicLoad(self.captureStop) == 0) {
+        const size_t got = self.capture.readChunk(chunk.ptr, chunk.length, 120);
+        if (got == 0) continue;
+
+        double sumAbs = 0.0;
+        for (size_t i = 0; i < got; i++) {
+            const int v = chunk[i];
+            sumAbs += (v < 0) ? -v : v;
+        }
+        const float avgAbs = cast(float)(sumAbs / cast(double) got);
+        const float thresh = (noiseFloor * 2.4f > 500.0f) ? (noiseFloor * 2.4f) : 500.0f;
+
+        if (avgAbs >= thresh) {
+            inSpeech = true;
+            silenceChunks = 0;
+            const size_t take = (uttLen + got <= MAX_UTT_SAMPLES) ? got : (MAX_UTT_SAMPLES - uttLen);
+            if (take > 0) {
+                memcpy(utt + uttLen, chunk.ptr, take * short.sizeof);
+                uttLen += take;
+            }
+        } else if (inSpeech) {
+            silenceChunks++;
+            if (silenceChunks >= 4 || uttLen >= MAX_UTT_SAMPLES) {
+                if (uttLen >= 3200 && self.lastContext !is null) {
+                    auto ctx = self.lastContext;
+                    auto gram = ctx.activeGrammar;
+                    if (ctx.state == SPCONTEXTSTATE.SPCS_ENABLED && gram !is null &&
+                        gram.ruleActive && gram.grammarState != SPGRAMMARSTATE.SPGS_DISABLED &&
+                        gram.engine.grammar.count > 0) {
+                        const m = gram.engine.recognizePcm16(utt, uttLen, WAVE_IN_SAMPLE_RATE, 0.30f);
+                        if (m.matched) {
+                            ctx.pushRecognition(gram.engine.grammar.phrases[m.phraseIdx].slice(), m.confidence);
+                        }
+                    }
+                }
+                uttLen = 0;
+                inSpeech = false;
+                silenceChunks = 0;
+            }
+        } else {
+            noiseFloor = noiseFloor * 0.92f + avgAbs * 0.08f;
+        }
+    }
+    return 0;
 }
 
 private extern (Windows) @nogc nothrow {
@@ -245,6 +336,7 @@ private extern (Windows) @nogc nothrow {
     int ctxCreateGrammar(void* raw, ulong id, void** ppGram) {
         if (ppGram is null) return HResult.E_POINTER;
         auto g = SpRecoGrammar.create(raw, id);
+        if (g !is null) (cast(SpRecoContext*) raw).activeGrammar = g;
         *ppGram = g;
         return (g !is null) ? HResult.S_OK : HResult.E_OUTOFMEMORY;
     }
@@ -301,6 +393,7 @@ private extern (Windows) @nogc nothrow {
         auto self = cast(SpRecognizer*) raw;
         const uint r = self.refs.release();
         if (r == 0) {
+            self.stopCapture();
             objectDestroyed();
             free(self);
         }
@@ -340,7 +433,13 @@ private extern (Windows) @nogc nothrow {
         return HResult.S_OK;
     }
     int recSetState(void* raw, SPRECOSTATE st) {
-        (cast(SpRecognizer*) raw).recoState = st;
+        auto self = cast(SpRecognizer*) raw;
+        self.recoState = st;
+        if (st == SPRECOSTATE.SPRST_ACTIVE || st == SPRECOSTATE.SPRST_ACTIVE_ALWAYS) {
+            self.startCaptureIfNeeded();
+        } else {
+            self.stopCapture();
+        }
         return HResult.S_OK;
     }
     int recGetStatus(void*, SPRECOGNIZERSTATUS* pSt) {

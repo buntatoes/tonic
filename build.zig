@@ -13,6 +13,15 @@ fn applyPortableX86Baseline(query: std.Target.Query) std.Target.Query {
     return out;
 }
 
+fn ldcCpuFlag(target: std.Target) ?[]const u8 {
+    if (target.cpu.arch != .x86_64) return null;
+    const name = target.cpu.model.name;
+    if (std.mem.eql(u8, name, "x86_64_v2")) return "-mcpu=x86-64-v2";
+    if (std.mem.eql(u8, name, "x86_64_v3")) return "-mcpu=x86-64-v3";
+    if (std.mem.eql(u8, name, "x86_64_v4")) return "-mcpu=x86-64-v4";
+    return "-mcpu=x86-64-v2";
+}
+
 const WinArch = struct {
     key: []const u8,
     arch: std.Target.Cpu.Arch,
@@ -36,6 +45,19 @@ const core_sources = [_][]const u8{
     "src/tonic/asr/srgs.d",
     "src/tonic/asr/grammar.d",
     "src/tonic/host/bridge.d",
+    "src/tonic/games/types.d",
+    "src/tonic/engines/generic.d",
+    "src/tonic/engines/unity.d",
+    "src/tonic/engines/ue4.d",
+    "src/tonic/engines/ue5.d",
+    "src/tonic/engines/sdl_love.d",
+    "src/tonic/engines/registry.d",
+    "src/tonic/games/g2784470_9kings.d",
+    "src/tonic/games/g2379780_balatro.d",
+    "src/tonic/games/g548430_drg.d",
+    "src/tonic/games/g739630_phasmophobia.d",
+    "src/tonic/games/g374320_ds3.d",
+    "src/tonic/games/registry.d",
     "src/tonic/game_fixes.d",
     "src/tonic/sapi/state.d",
     "src/tonic/sapi/winmm.d",
@@ -89,6 +111,7 @@ fn compileDObject(
     src_path: []const u8,
     triple: []const u8,
     pic: bool,
+    hidden_vis: bool,
     release_halt: bool,
     cpu_flag: ?[]const u8,
 ) std.Build.LazyPath {
@@ -97,11 +120,13 @@ fn compileDObject(
         cmd.addArgs(&.{ "-release", "-checkaction=halt" });
     }
     if (pic) cmd.addArg("-relocation-model=pic");
+    if (hidden_vis) cmd.addArg("-fvisibility=hidden");
     cmd.addArg(b.fmt("-mtriple={s}", .{triple}));
     if (cpu_flag) |cf| cmd.addArg(cf);
     cmd.addArgs(&.{ "-c", src_path, "-of" });
     const stem = std.fs.path.stem(src_path);
-    const out_obj = cmd.addOutputFileArg(b.fmt("{s}_{s}.o", .{ stem, triple }));
+    const parent = std.fs.path.basename(std.fs.path.dirname(src_path) orelse "root");
+    const out_obj = cmd.addOutputFileArg(b.fmt("{s}_{s}_{s}.o", .{ parent, stem, triple }));
     cmd.setCwd(b.path("."));
     for (core_sources) |dep| cmd.addFileInput(b.path(dep));
     cmd.addFileInput(b.path("src/tonic/sapi/dllmain.d"));
@@ -134,9 +159,9 @@ pub fn build(b: *std.Build) void {
         .x86 => "i386-unknown-linux-gnu",
         else => "x86_64-unknown-linux-gnu",
     };
-    const host_cpu_flag: ?[]const u8 = if (eff_target.result.cpu.arch == .x86_64) "-mattr=+sse2" else null;
+    const host_cpu_flag = ldcCpuFlag(eff_target.result);
 
-    // Native shared library (libtonic.so)
+    // Native shared library (libtonic.so, hidden default visibility -> only tonic_* exported)
     const tonic_so_mod = b.createModule(.{
         .target = eff_target,
         .optimize = optimize,
@@ -144,7 +169,7 @@ pub fn build(b: *std.Build) void {
         .strip = (optimize != .debug),
     });
     for (core_sources) |src| {
-        const obj = compileDObject(b, ldc2, src, host_triple, true, false, host_cpu_flag);
+        const obj = compileDObject(b, ldc2, src, host_triple, true, true, false, host_cpu_flag);
         tonic_so_mod.addObjectFile(obj);
     }
     tonic_so_mod.linkSystemLibrary("m", .{});
@@ -165,9 +190,9 @@ pub fn build(b: *std.Build) void {
         .strip = (optimize != .debug),
     });
     for (core_sources) |src| {
-        cli_mod.addObjectFile(compileDObject(b, ldc2, src, host_triple, false, false, host_cpu_flag));
+        cli_mod.addObjectFile(compileDObject(b, ldc2, src, host_triple, false, false, false, host_cpu_flag));
     }
-    cli_mod.addObjectFile(compileDObject(b, ldc2, "src/tonic/cli/main.d", host_triple, false, false, host_cpu_flag));
+    cli_mod.addObjectFile(compileDObject(b, ldc2, "src/tonic/cli/main.d", host_triple, false, false, false, host_cpu_flag));
     cli_mod.linkSystemLibrary("m", .{});
     if (eff_target.result.os.tag == .linux) cli_mod.linkSystemLibrary("dl", .{});
 
@@ -188,6 +213,7 @@ pub fn build(b: *std.Build) void {
                 .aarch64 => "aarch64-windows-gnu",
                 else => unreachable,
             };
+            const pe_cpu_flag: ?[]const u8 = if (wa.arch == .x86_64) (host_cpu_flag orelse "-mcpu=x86-64-v2") else null;
 
             const link_cmd = b.addSystemCommand(&.{
                 b.graph.zig_exe,
@@ -198,7 +224,7 @@ pub fn build(b: *std.Build) void {
                 "-s",
             });
             for (sapi_sources) |src| {
-                const win_obj = compileDObject(b, ldc2, src, wa.triple, false, true, null);
+                const win_obj = compileDObject(b, ldc2, src, wa.triple, false, false, true, pe_cpu_flag);
                 link_cmd.addFileArg(win_obj);
             }
             link_cmd.addFileArg(b.path("src/tonic/sapi/sapi.def"));
