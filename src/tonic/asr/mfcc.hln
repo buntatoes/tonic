@@ -1,0 +1,227 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Radix-2 FFT, Mel filterbank, MFCC feature extractor, and banded DTW.
+
+import "tonic/c_rt" as crt
+
+const fft_size: Usize = 512
+const num_mel_bands: Usize = 26
+const num_cepstral: Usize = 13
+const pi_f32: F32 = 3.14159265358979323846
+
+@[repr(C)]
+struct Complex
+  re: F32
+  im: F32
+end
+
+# In-place Radix-2 Cooley-Tukey FFT over fft_size samples.
+@[nogc]
+def fft_radix2(buf: Ptr[Complex]?) -> Void
+  if buf == nil
+    return
+  end
+
+  # Bit-reversal permutation
+  j: Usize = 0
+  i: Usize = 0
+  while i < fft_size
+    if i < j
+      tmp = buf[i]
+      buf[i] = buf[j]
+      buf[j] = tmp
+    end
+    bit = fft_size >> 1
+    while bit != 0 and (j & bit) != 0
+      j ^= bit
+      bit >>= 1
+    end
+    j |= bit
+    i += 1
+  end
+
+  len: Usize = 2
+  while len <= fft_size
+    angle = -2.0 * pi_f32 / len.to_f32
+    wlen = Complex.new(crt.c_cosf(angle), crt.c_sinf(angle))
+    half = len >> 1
+    bi: Usize = 0
+    while bi < fft_size
+      w = Complex.new(1.0, 0.0)
+      k: Usize = 0
+      while k < half
+        u = buf[bi + k]
+        t = buf[bi + k + half]
+        v = Complex.new(w.re * t.re - w.im * t.im, w.re * t.im + w.im * t.re)
+        buf[bi + k] = Complex.new(u.re + v.re, u.im + v.im)
+        buf[bi + k + half] = Complex.new(u.re - v.re, u.im - v.im)
+        w = Complex.new(w.re * wlen.re - w.im * wlen.im, w.re * wlen.im + w.im * wlen.re)
+        k += 1
+      end
+      bi += len
+    end
+    len <<= 1
+  end
+end
+
+@[nogc]
+def hz_to_mel(hz: F32) -> F32
+  2595.0 * crt.c_log10f(1.0 + hz / 700.0)
+end
+
+@[nogc]
+def mel_to_hz(mel: F32) -> F32
+  700.0 * (crt.c_powf(10.0, mel / 2595.0) - 1.0)
+end
+
+# Computes num_cepstral static MFCCs for a single 16 kHz audio frame (frame_len <= fft_size).
+@[nogc]
+def compute_frame_mfcc(samples: Ptr[I16]?, frame_len: Usize, sr: F32, out_cepstral: Ptr[F32]?) -> Void
+  if samples == nil or out_cepstral == nil or frame_len == 0
+    return
+  end
+  n = frame_len
+  if n > fft_size
+    n = fft_size
+  end
+
+  spec = StaticArray[Complex, 512].zero()
+  prev: F32 = 0.0
+  denom_n: F32 = 1.0
+  if n > 1
+    denom_n = (n - 1).to_f32
+  end
+  i: Usize = 0
+  while i < n
+    cur = samples[i].to_f32 / 32768.0
+    pre = cur - 0.97 * prev
+    prev = cur
+    win = 0.54 - 0.46 * crt.c_cosf(2.0 * pi_f32 * i.to_f32 / denom_n)
+    spec[i] = Complex.new(pre * win, 0.0)
+    i += 1
+  end
+
+  fft_radix2(&spec[0])
+
+  pow_spec = StaticArray[F32, 257].zero()
+  k: Usize = 0
+  while k <= 256
+    pow_spec[k] = (spec[k].re * spec[k].re + spec[k].im * spec[k].im) / fft_size.to_f32
+    k += 1
+  end
+
+  mel_min = hz_to_mel(80.0)
+  mel_max = hz_to_mel(sr * 0.48)
+  mel_pts = StaticArray[F32, 28].zero()
+  m: Usize = 0
+  while m < 28
+    mel = mel_min + (mel_max - mel_min) * m.to_f32 / 27.0
+    mel_pts[m] = (mel_to_hz(mel) * 513.0) / sr
+    m += 1
+  end
+
+  log_mel = StaticArray[F32, 26].zero()
+  mb: Usize = 0
+  while mb < num_mel_bands
+    left = mel_pts[mb]
+    center = mel_pts[mb + 1]
+    right = mel_pts[mb + 2]
+    energy: F32 = 0.0000000001
+    bk: Usize = 1
+    while bk <= 256
+      fk = bk.to_f32
+      w: F32 = 0.0
+      if fk >= left and fk <= center and center > left
+        w = (fk - left) / (center - left)
+      elsif fk > center and fk <= right and right > center
+        w = (right - fk) / (right - center)
+      end
+      energy = energy + pow_spec[bk] * w
+      bk += 1
+    end
+    log_mel[mb] = crt.c_logf(energy)
+    mb += 1
+  end
+
+  # DCT-II
+  c: Usize = 0
+  while c < num_cepstral
+    sum: F32 = 0.0
+    dm: Usize = 0
+    while dm < num_mel_bands
+      sum = sum + log_mel[dm] * crt.c_cosf(pi_f32 * c.to_f32 * (dm.to_f32 + 0.5) / num_mel_bands.to_f32)
+      dm += 1
+    end
+    out_cepstral[c] = sum
+    c += 1
+  end
+end
+
+# Sakoe-Chiba banded L1 DTW normalized distance between two cepstral sequences.
+@[nogc]
+def banded_dtw_distance(seq_a: Ptr[F32]?, frames_a: Usize, seq_b: Ptr[F32]?, frames_b: Usize, feat_dim: Usize, band_radius: Usize) -> F32
+  if seq_a == nil or seq_b == nil or frames_a == 0 or frames_b == 0 or feat_dim == 0
+    return 1000000000.0
+  end
+  if frames_a > 128 or frames_b > 128
+    return 1000000000.0
+  end
+
+  prev_row = StaticArray[F32, 128].zero()
+  cur_row = StaticArray[F32, 128].zero()
+  j0: Usize = 0
+  while j0 < frames_b
+    prev_row[j0] = 1000000000.0
+    j0 += 1
+  end
+  prev_row[0] = 0.0
+
+  i: Usize = 0
+  while i < frames_a
+    jc: Usize = 0
+    while jc < frames_b
+      cur_row[jc] = 1000000000.0
+      jc += 1
+    end
+    j_center = (i * frames_b) / frames_a
+    j_lo: Usize = 0
+    if j_center > band_radius
+      j_lo = j_center - band_radius
+    end
+    j_hi = frames_b - 1
+    if j_center + band_radius < frames_b
+      j_hi = j_center + band_radius
+    end
+
+    j = j_lo
+    while j <= j_hi
+      d: F32 = 0.0
+      a = seq_a.offset((i * feat_dim).to_isize)
+      b = seq_b.offset((j * feat_dim).to_isize)
+      k: Usize = 0
+      while k < feat_dim
+        d = d + crt.c_fabsf(a[k] - b[k])
+        k += 1
+      end
+
+      best = prev_row[j]
+      if j > 0 and cur_row[j - 1] < best
+        best = cur_row[j - 1]
+      end
+      if j > 0 and prev_row[j - 1] < best
+        best = prev_row[j - 1]
+      end
+      cur_row[j] = d + best
+      j += 1
+    end
+
+    jr: Usize = 0
+    while jr < frames_b
+      prev_row[jr] = cur_row[jr]
+      jr += 1
+    end
+    i += 1
+  end
+  prev_row[frames_b - 1] / (frames_a + frames_b).to_f32
+end

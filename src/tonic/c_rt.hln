@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Standard C runtime and math bindings shared by zero-GC Tonic modules.
+
+extern "C" def c_malloc(size: Usize) -> Ptr[Void]? = "malloc"
+extern "C" def c_calloc(count: Usize, size: Usize) -> Ptr[Void]? = "calloc"
+extern "C" def c_realloc(ptr: Ptr[Void]?, size: Usize) -> Ptr[Void]? = "realloc"
+extern "C" def c_free(ptr: Ptr[Void]?) -> Void = "free"
+extern "C" def c_memcpy(dst: Ptr[Void], src: Ptr[Void], n: Usize) -> Ptr[Void] = "memcpy"
+extern "C" def c_memset(dst: Ptr[Void], val: I32, n: Usize) -> Ptr[Void] = "memset"
+extern "C" def c_strlen(s: Ptr[U8]) -> Usize = "strlen"
+extern "C" def c_strcmp(a: Ptr[U8], b: Ptr[U8]) -> I32 = "strcmp"
+extern "C" def c_atoi(s: Ptr[U8]) -> I32 = "atoi"
+extern "C" def c_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
+
+extern "C" def c_expf(x: F32) -> F32 = "expf"
+extern "C" def c_cosf(x: F32) -> F32 = "cosf"
+extern "C" def c_sinf(x: F32) -> F32 = "sinf"
+extern "C" def c_logf(x: F32) -> F32 = "logf"
+extern "C" def c_log10f(x: F32) -> F32 = "log10f"
+extern "C" def c_powf(base: F32, exp: F32) -> F32 = "powf"
+extern "C" def c_fabsf(x: F32) -> F32 = "fabsf"
+
+@[cfg(not(os = "windows"))]
+extern "C" def c_fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[Void]? = "fopen"
+@[cfg(not(os = "windows"))]
+extern "C" def c_fread(buf: Ptr[Void], size: Usize, count: Usize, stream: Ptr[Void]) -> Usize = "fread"
+@[cfg(not(os = "windows"))]
+extern "C" def c_fwrite(buf: Ptr[Void], size: Usize, count: Usize, stream: Ptr[Void]) -> Usize = "fwrite"
+@[cfg(not(os = "windows"))]
+extern "C" def c_fclose(stream: Ptr[Void]) -> I32 = "fclose"
+@[cfg(not(os = "windows"))]
+extern "C" def c_fseek(stream: Ptr[Void], offset: I64, whence: I32) -> I32 = "fseek"
+@[cfg(not(os = "windows"))]
+extern "C" def c_ftell(stream: Ptr[Void]) -> I64 = "ftell"
+@[cfg(not(os = "windows"))]
+extern "C" def c_printf(fmt: Ptr[U8], ...) -> I32 = "printf"
+@[cfg(not(os = "windows"))]
+extern "C" def c_fputs(s: Ptr[U8], stream: Ptr[Void]) -> I32 = "fputs"
+@[cfg(not(os = "windows"))]
+extern "C" stderr_handle: Ptr[Void] = "stderr"
+
+const seek_set: I32 = 0
+const seek_end: I32 = 2

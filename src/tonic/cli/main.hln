@@ -1,0 +1,336 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Native CLI for Tonic (tonic info, tonic speak, tonic recognize).
+
+import "tonic/c_rt" as crt
+import "tonic/root" as root
+import "tonic/tts/synth" as synth
+import "tonic/asr/mfcc" as mfcc
+import "tonic/asr/srgs" as srgs
+import "tonic/asr/grammar" as gram
+import "tonic/host/bridge" as bridge
+
+@[nogc]
+def eprint_str(s: String) -> Void
+  _ = crt.c_fputs(s.cstr, crt.stderr_handle)
+end
+
+@[nogc]
+def print_usage() -> Void
+  s1 = "Tonic - From-scratch Apache-2.0 Speech Synthesis & Finite-Grammar ASR Engine\n\n"
+  s2 = "Usage:\n"
+  s3 = "  tonic info\n"
+  s4 = "  tonic speak \"<text>\" [--wav <out.wav>] [--rate <-10..10>] [--volume <0..100>] [--ssml]\n"
+  s5 = "  tonic recognize <input.wav> [--grammar <file.xml>] [--phrase \"<cmd>\" ...]\n"
+  s6 = "  tonic --version\n"
+  s7 = "  tonic --help\n"
+  _ = crt.c_printf(s1.cstr)
+  _ = crt.c_printf(s2.cstr)
+  _ = crt.c_printf(s3.cstr)
+  _ = crt.c_printf(s4.cstr)
+  _ = crt.c_printf(s5.cstr)
+  _ = crt.c_printf(s6.cstr)
+  _ = crt.c_printf(s7.cstr)
+end
+
+@[nogc]
+def cmd_info() -> I32
+  hb = bridge.init_bridge()
+  st = (&hb).status()
+
+  f_ver = "Tonic %s\n"
+  f_lic = "  License:            Apache-2.0\n"
+  f_tts = "  TTS Engine:         Klatt-style 3-formant resonator synthesizer (%u Hz, 16-bit PCM) + SSML/SAPI XML\n"
+  f_asr = "  ASR Engine:         Radix-2 FFT (%zu-pt), %zu-band Mel, %zu-dim MFCC, banded DTW\n"
+  f_grm = "  Grammar Formats:    W3C SRGS XML, SAPI 5 XML, and plain phrase lists\n"
+  f_sap = "  SAPI 5 Frontend:    sapi.dll (ISpVoice, ISpRecognizer, ISpRecoContext, ISpRecoGrammar, ISpRecoResult, ISpObjectToken)\n"
+  f_brg = "  Active Host Bridge: %s\n"
+  f_prb = "  Host Probe Disabled:%s\n"
+  f_spd = "  speechd Library:    %s\n"
+
+  _ = crt.c_printf(f_ver.cstr, root.tonic_version())
+  _ = crt.c_printf(f_lic.cstr)
+  _ = crt.c_printf(f_tts.cstr, synth.sample_rate)
+  _ = crt.c_printf(f_asr.cstr, mfcc.fft_size, mfcc.num_mel_bands, mfcc.num_cepstral)
+  _ = crt.c_printf(f_grm.cstr)
+  _ = crt.c_printf(f_sap.cstr)
+
+  b_name = "builtin-formant"
+  if st.backend == BackendKind.host_speechd
+    b_name = "host-speech-dispatcher (libspeechd.so.2)"
+  end
+  _ = crt.c_printf(f_brg.cstr, b_name.cstr)
+
+  p_dis = " no"
+  if st.host_probe_disabled
+    p_dis = " yes (TONIC_NO_HOST_SPEECH)"
+  end
+  _ = crt.c_printf(f_prb.cstr, p_dis.cstr)
+
+  s_lib = "not found (using built-in formant synth)"
+  if st.speechd_library_found
+    s_lib = "detected"
+  end
+  _ = crt.c_printf(f_spd.cstr, s_lib.cstr)
+
+  (&hb).deinit()
+  0
+end
+
+@[nogc]
+def cmd_speak(argc: I32, argv: Ptr[Ptr[U8]]) -> I32
+  if argc < 3
+    eprint_str("tonic: speak requires a text argument\n")
+    return 2
+  end
+
+  text_ptr: Ptr[U8]? = nil
+  wav_path: Ptr[U8]? = nil
+  rate: I32 = 0
+  volume: U16 = 100
+
+  kw_wav = "--wav"
+  kw_rate = "--rate"
+  kw_vol = "--volume"
+  kw_ssml = "--ssml"
+
+  i: I32 = 2
+  while i < argc
+    arg = argv[i.to_usize]
+    if crt.c_strcmp(arg, kw_wav.cstr) == 0
+      if i + 1 >= argc
+        eprint_str("tonic: --wav requires an output file path\n")
+        return 2
+      end
+      i += 1
+      wav_path = argv[i.to_usize]
+    elsif crt.c_strcmp(arg, kw_rate.cstr) == 0
+      if i + 1 >= argc
+        eprint_str("tonic: --rate requires an integer in -10..10\n")
+        return 2
+      end
+      i += 1
+      rate = crt.c_atoi(argv[i.to_usize])
+    elsif crt.c_strcmp(arg, kw_vol.cstr) == 0
+      if i + 1 >= argc
+        eprint_str("tonic: --volume requires an integer in 0..100\n")
+        return 2
+      end
+      i += 1
+      v = crt.c_atoi(argv[i.to_usize])
+      if v < 0
+        v = 0
+      elsif v > 100
+        v = 100
+      end
+      volume = v.to_u16
+    elsif crt.c_strcmp(arg, kw_ssml.cstr) == 0
+      # SSML/SAPI tags are parsed automatically when present.
+    elsif text_ptr == nil
+      text_ptr = arg
+    end
+    i += 1
+  end
+
+  if text_ptr == nil
+    eprint_str("tonic: missing text argument\n")
+    return 2
+  end
+
+  samples: Ptr[I16]? = nil
+  count: Usize = 0
+  if root.tonic_synthesize_pcm16(text_ptr, rate, volume, &samples, &count) != 0
+    eprint_str("tonic: synthesis failed\n")
+    return 1
+  end
+
+  if wav_path != nil
+    wav_len: Usize = 0
+    wav = synth.encode_wav_alloc(samples, count, synth.sample_rate, &wav_len)
+    if wav == nil
+      root.tonic_free_pcm16(samples, count)
+      eprint_str("tonic: out of memory encoding WAV\n")
+      return 1
+    end
+    mode_wb = "wb"
+    f = crt.c_fopen(wav_path, mode_wb.cstr)
+    if f == nil
+      crt.c_free(wav.as_ptr[Void]())
+      root.tonic_free_pcm16(samples, count)
+      eprint_str("tonic: failed to open output WAV\n")
+      return 1
+    end
+    _ = crt.c_fwrite(wav.as_ptr[Void](), 1, wav_len, f)
+    _ = crt.c_fclose(f)
+    crt.c_free(wav.as_ptr[Void]())
+    f_wrote = "Wrote %zu PCM samples (%zu bytes) to %s\n"
+    _ = crt.c_printf(f_wrote.cstr, count, wav_len, wav_path)
+  else
+    f_syn = "Synthesized %zu PCM samples at %u Hz\n"
+    _ = crt.c_printf(f_syn.cstr, count, synth.sample_rate)
+  end
+
+  root.tonic_free_pcm16(samples, count)
+  0
+end
+
+@[nogc]
+def cmd_recognize(argc: I32, argv: Ptr[Ptr[U8]]) -> I32
+  if argc < 3
+    eprint_str("tonic: recognize requires an input WAV path\n")
+    return 2
+  end
+
+  wav_path: Ptr[U8]? = nil
+  grammar_path: Ptr[U8]? = nil
+  rec_v = crt.c_calloc(1, sizeof[GrammarRecognizer]())
+  if rec_v == nil
+    return 1
+  end
+  rec = rec_v.as_ptr[GrammarRecognizer]()
+  pg = &rec.grammar
+
+  kw_gram = "--grammar"
+  kw_phr = "--phrase"
+
+  i: I32 = 2
+  while i < argc
+    arg = argv[i.to_usize]
+    if crt.c_strcmp(arg, kw_gram.cstr) == 0 and i + 1 < argc
+      i += 1
+      grammar_path = argv[i.to_usize]
+    elsif crt.c_strcmp(arg, kw_phr.cstr) == 0 and i + 1 < argc
+      i += 1
+      p = argv[i.to_usize]
+      plen = crt.c_strlen(p)
+      _ = pg.add_phrase(p, plen)
+    elsif wav_path == nil
+      wav_path = arg
+    end
+    i += 1
+  end
+
+  if wav_path == nil
+    rec.release()
+    crt.c_free(rec_v)
+    eprint_str("tonic: missing input WAV path\n")
+    return 2
+  end
+
+  if grammar_path != nil
+    mode_rb = "rb"
+    gf = crt.c_fopen(grammar_path, mode_rb.cstr)
+    if gf == nil
+      rec.release()
+      crt.c_free(rec_v)
+      eprint_str("tonic: failed to open grammar file\n")
+      return 1
+    end
+    _ = crt.c_fseek(gf, 0, crt.seek_end)
+    sz = crt.c_ftell(gf)
+    _ = crt.c_fseek(gf, 0, crt.seek_set)
+    if sz <= 0 or sz > 1048576
+      _ = crt.c_fclose(gf)
+      rec.release()
+      crt.c_free(rec_v)
+      eprint_str("tonic: invalid grammar file size\n")
+      return 1
+    end
+    gbytes_v = crt.c_malloc(sz.to_usize)
+    if gbytes_v == nil
+      _ = crt.c_fclose(gf)
+      rec.release()
+      crt.c_free(rec_v)
+      return 1
+    end
+    got = crt.c_fread(gbytes_v, 1, sz.to_usize, gf)
+    _ = crt.c_fclose(gf)
+    ok = srgs.parse_grammar_bytes(gbytes_v.as_ptr[U8](), got, pg)
+    crt.c_free(gbytes_v)
+    if !ok
+      rec.release()
+      crt.c_free(rec_v)
+      eprint_str("tonic: failed to parse grammar file\n")
+      return 1
+    end
+  end
+
+  if pg.count == 0
+    rec.release()
+    crt.c_free(rec_v)
+    eprint_str("tonic: no grammar phrases provided\n")
+    return 2
+  end
+
+  if !rec.build_templates()
+    rec.release()
+    crt.c_free(rec_v)
+    return 1
+  end
+
+  pcm_count: Usize = 0
+  sr: U32 = 16000
+  pcm = gram.read_wav_pcm16_alloc(wav_path, &pcm_count, &sr)
+  if pcm == nil
+    rec.release()
+    crt.c_free(rec_v)
+    eprint_str("tonic: failed to read WAV file\n")
+    return 1
+  end
+
+  m = rec.recognize_pcm16(pcm, pcm_count, sr, 0.20)
+  crt.c_free(pcm.as_ptr[Void]())
+  if !m.matched
+    f_no = "NO_MATCH (best_confidence=%.3f)\n"
+    _ = crt.c_printf(f_no.cstr, m.confidence.to_f64)
+    rec.release()
+    crt.c_free(rec_v)
+    return 1
+  end
+
+  ph_p = &pg.phrases[m.phrase_idx]
+  f_ok = "MATCH \"%s\" (confidence=%.3f)\n"
+  _ = crt.c_printf(f_ok.cstr, &ph_p.text[0], m.confidence.to_f64)
+  rec.release()
+  crt.c_free(rec_v)
+  0
+end
+
+@[nogc]
+@[export("main")]
+def c_main(argc: I32, argv: Ptr[Ptr[U8]]) -> I32
+  if argc < 2
+    print_usage()
+    return 0
+  end
+  cmd = argv[1]
+  kw_ver = "--version"
+  kw_help = "--help"
+  kw_h = "-h"
+  kw_info = "info"
+  kw_speak = "speak"
+  kw_rec = "recognize"
+
+  if crt.c_strcmp(cmd, kw_ver.cstr) == 0
+    f_ver = "Tonic %s\n"
+    _ = crt.c_printf(f_ver.cstr, root.tonic_version())
+    return 0
+  end
+  if crt.c_strcmp(cmd, kw_help.cstr) == 0 or crt.c_strcmp(cmd, kw_h.cstr) == 0
+    print_usage()
+    return 0
+  end
+  if crt.c_strcmp(cmd, kw_info.cstr) == 0
+    return cmd_info()
+  end
+  if crt.c_strcmp(cmd, kw_speak.cstr) == 0
+    return cmd_speak(argc, argv)
+  end
+  if crt.c_strcmp(cmd, kw_rec.cstr) == 0
+    return cmd_recognize(argc, argv)
+  end
+
+  print_usage()
+  1
+end

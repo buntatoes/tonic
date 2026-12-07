@@ -1,0 +1,312 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Bounded W3C SRGS XML, SAPI 5 XML, and plain phrase-list grammar parser.
+
+import "tonic/c_rt" as crt
+
+const max_grammar_phrases: Usize = 64
+const max_phrase_len: Usize = 128
+
+@[repr(C)]
+struct GrammarPhrase
+  text: StaticArray[U8, 128]
+  len: Usize
+end
+
+@[repr(C)]
+struct ParsedGrammar
+  phrases: StaticArray[GrammarPhrase, 64]
+  count: Usize
+
+  @[nogc]
+  mut def add_phrase(raw_ptr: Ptr[U8]?, raw_len: Usize) -> Bool
+    if raw_ptr == nil or raw_len == 0
+      return false
+    end
+    s: Usize = 0
+    e = raw_len
+    while s < e and (raw_ptr[s] == 32 or raw_ptr[s] == 9 or raw_ptr[s] == 13 or raw_ptr[s] == 10)
+      s += 1
+    end
+    while e > s and (raw_ptr[e - 1] == 32 or raw_ptr[e - 1] == 9 or raw_ptr[e - 1] == 13 or raw_ptr[e - 1] == 10)
+      e -= 1
+    end
+    if s >= e or self.count >= max_grammar_phrases
+      return false
+    end
+
+    t_ptr = raw_ptr.offset(s.to_isize)
+    t_len = e - s
+
+    i: Usize = 0
+    while i < self.count
+      ph_p = &self.phrases[i]
+      if ph_p.len == t_len
+        same = true
+        k: Usize = 0
+        while k < t_len
+          if ph_p.text[k] != t_ptr[k]
+            same = false
+            break
+          end
+          k += 1
+        end
+        if same
+          return true
+        end
+      end
+      i += 1
+    end
+
+    n = t_len
+    if n >= max_phrase_len - 1
+      n = max_phrase_len - 1
+    end
+    idx = self.count
+    dst_p = &self.phrases[idx]
+    _ = crt.c_memcpy((&dst_p.text[0]).as_ptr[Void](), t_ptr.as_ptr[Void](), n)
+    dst_p.text[n] = 0
+    dst_p.len = n
+    self.count += 1
+    true
+  end
+end
+
+@[nogc]
+def eq_ignore_case(a_ptr: Ptr[U8], a_len: Usize, b_ptr: Ptr[U8], b_len: Usize) -> Bool
+  if a_len != b_len
+    return false
+  end
+  i: Usize = 0
+  while i < a_len
+    ca = a_ptr[i]
+    cb = b_ptr[i]
+    if ca >= 65 and ca <= 90
+      ca = (ca + 32).to_u8
+    end
+    if cb >= 65 and cb <= 90
+      cb = (cb + 32).to_u8
+    end
+    if ca != cb
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def contains_ignore_case(h_ptr: Ptr[U8], h_len: Usize, n_ptr: Ptr[U8], n_len: Usize) -> Bool
+  if n_len == 0 or h_len < n_len
+    return false
+  end
+  limit = h_len - n_len
+  i: Usize = 0
+  while i <= limit
+    if eq_ignore_case(h_ptr.offset(i.to_isize), n_len, n_ptr, n_len)
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+# Parses UTF-8 or UTF-16LE XML (W3C SRGS or SAPI 5 XML) or plain line-separated phrases.
+# Rejects compiled binary CFG blobs cleanly (returns false).
+@[nogc]
+def parse_grammar_bytes(data: Ptr[U8]?, len: Usize, out_gram: Ptr[ParsedGrammar]) -> Bool
+  if data == nil or len == 0
+    return false
+  end
+
+  utf8_ptr = data
+  utf8_len = len
+  scratch: Ptr[U8]? = nil
+
+  has_bom16 = (len >= 2 and data[0] == 0xFF and data[1] == 0xFE)
+  looks_ascii16 = (len >= 4 and data[1] == 0 and data[3] == 0 and (data[0] == 60 or (data[0] >= 0x20 and data[0] < 0x7F and data[2] >= 0x20 and data[2] < 0x7F)))
+  is_utf16le = (has_bom16 or looks_ascii16)
+
+  if is_utf16le
+    start: Usize = 0
+    if has_bom16
+      start = 2
+    end
+    max_units = (len - start) / 2
+    raw = crt.c_malloc(max_units + 1)
+    if raw == nil
+      return false
+    end
+    sc = raw.as_ptr[U8]()
+    scratch = sc
+    k: Usize = 0
+    p = start
+    while p + 1 < len
+      u: U16 = (data[p].to_u16 | (data[p + 1].to_u16 << 8))
+      if u != 0
+        if u < 0x20 and u != 9 and u != 13 and u != 10
+          crt.c_free(sc.as_ptr[Void]())
+          return false
+        end
+        if u < 128
+          sc[k] = u.to_u8
+        else
+          sc[k] = 63
+        end
+        k += 1
+      end
+      p += 2
+    end
+    sc[k] = 0
+    utf8_ptr = sc
+    utf8_len = k
+  else
+    # Reject compiled binary SAPI CFG blobs containing control bytes.
+    sample = len
+    if sample > 64
+      sample = 64
+    end
+    bi: Usize = 0
+    while bi < sample
+      b = data[bi]
+      if b < 0x20 and b != 9 and b != 13 and b != 10
+        return false
+      end
+      bi += 1
+    end
+  end
+
+  kw_grammar = "<grammar"
+  kw_rule = "<rule"
+  kw_item_open = "<item"
+  kw_p_open = "<p>"
+  looks_xml = (contains_ignore_case(utf8_ptr, utf8_len, kw_grammar.cstr, kw_grammar.len) or contains_ignore_case(utf8_ptr, utf8_len, kw_rule.cstr, kw_rule.len) or contains_ignore_case(utf8_ptr, utf8_len, kw_item_open.cstr, kw_item_open.len) or contains_ignore_case(utf8_ptr, utf8_len, kw_p_open.cstr, kw_p_open.len))
+
+  if !looks_xml
+    line_start: Usize = 0
+    li: Usize = 0
+    while li <= utf8_len
+      at_end = (li == utf8_len)
+      is_sep = false
+      if !at_end
+        c = utf8_ptr[li]
+        is_sep = (c == 10 or c == 59)
+      end
+      if at_end or is_sep
+        if li > line_start
+          _ = out_gram.add_phrase(utf8_ptr.offset(line_start.to_isize), li - line_start)
+        end
+        line_start = li + 1
+      end
+      li += 1
+    end
+    sc_end = scratch
+    if sc_end != nil
+      crt.c_free(sc_end.as_ptr[Void]())
+    end
+    return out_gram.count > 0
+  end
+
+  # Extract text inside <item>...</item> or SAPI <P>...</P>.
+  kw_item = "item"
+  kw_p = "p"
+  kw_p_sp = "p "
+  kw_end_p = "/p"
+
+  i: Usize = 0
+  while i < utf8_len
+    if utf8_ptr[i] == 60
+      tag_end = i + 1
+      while tag_end < utf8_len and utf8_ptr[tag_end] != 62
+        tag_end += 1
+      end
+      if tag_end >= utf8_len
+        break
+      end
+      tag_ptr = utf8_ptr.offset((i + 1).to_isize)
+      tag_len = tag_end - (i + 1)
+
+      is_open_item = false
+      if tag_len > 0 and tag_ptr[0] != 47 and tag_ptr[0] != 63 and tag_ptr[0] != 33
+        cmp_len = tag_len
+        if cmp_len > 4
+          cmp_len = 4
+        end
+        if eq_ignore_case(tag_ptr, cmp_len, kw_item.cstr, kw_item.len)
+          is_open_item = true
+        elsif eq_ignore_case(tag_ptr, tag_len, kw_p.cstr, kw_p.len)
+          is_open_item = true
+        elsif tag_len >= 2 and eq_ignore_case(tag_ptr, 2, kw_p_sp.cstr, kw_p_sp.len)
+          is_open_item = true
+        end
+      end
+
+      if is_open_item
+        self_closing = (tag_len > 0 and tag_ptr[tag_len - 1] == 47)
+        if !self_closing
+          j = tag_end + 1
+          phrase_buf = StaticArray[U8, 128].zero()
+          p_len: Usize = 0
+          depth: I32 = 1
+          while j < utf8_len and depth > 0
+            if utf8_ptr[j] == 60
+              te = j + 1
+              while te < utf8_len and utf8_ptr[te] != 62
+                te += 1
+              end
+              if te >= utf8_len
+                break
+              end
+              in_ptr = utf8_ptr.offset((j + 1).to_isize)
+              in_len = te - (j + 1)
+              if in_len > 0 and in_ptr[0] == 47
+                if contains_ignore_case(in_ptr, in_len, kw_item.cstr, kw_item.len) or eq_ignore_case(in_ptr, in_len, kw_end_p.cstr, kw_end_p.len)
+                  depth -= 1
+                  if depth == 0
+                    j = te + 1
+                    break
+                  end
+                end
+              elsif contains_ignore_case(in_ptr, in_len, kw_item.cstr, kw_item.len)
+                depth += 1
+              end
+              if p_len > 0 and p_len + 1 < max_phrase_len and phrase_buf[p_len - 1] != 32
+                phrase_buf[p_len] = 32
+                p_len += 1
+              end
+              j = te + 1
+              next
+            end
+            if p_len + 1 < max_phrase_len
+              c = utf8_ptr[j]
+              if c == 10 or c == 13 or c == 9
+                c = 32
+              end
+              skip_sp = (c == 32 and (p_len == 0 or phrase_buf[p_len - 1] == 32))
+              if !skip_sp
+                phrase_buf[p_len] = c
+                p_len += 1
+              end
+            end
+            j += 1
+          end
+          if p_len > 0
+            _ = out_gram.add_phrase(&phrase_buf[0], p_len)
+          end
+          i = j
+          next
+        end
+      end
+      i = tag_end + 1
+    else
+      i += 1
+    end
+  end
+
+  sc_fin = scratch
+  if sc_fin != nil
+    crt.c_free(sc_fin.as_ptr[Void]())
+  end
+  out_gram.count > 0
+end

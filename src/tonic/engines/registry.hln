@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "tonic/games/types" as types
+import "tonic/engines/generic" as eng_generic
+import "tonic/engines/unity" as eng_unity
+import "tonic/engines/ue4" as eng_ue4
+import "tonic/engines/ue5" as eng_ue5
+import "tonic/engines/sdl_love" as eng_sdl_love
+
+@[nogc]
+def eq_ignore_case(a_ptr: Ptr[U8], a_len: Usize, b_ptr: Ptr[U8], b_len: Usize) -> Bool
+  if a_len != b_len
+    return false
+  end
+  i: Usize = 0
+  while i < a_len
+    ca = a_ptr[i]
+    cb = b_ptr[i]
+    if ca >= 65 and ca <= 90
+      ca = (ca + 32).to_u8
+    end
+    if cb >= 65 and cb <= 90
+      cb = (cb + 32).to_u8
+    end
+    if ca != cb
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def resolve(kind: EngineKind) -> EngineProfile
+  match kind
+  when .generic
+    return eng_generic.profile
+  when .unity
+    return eng_unity.profile
+  when .ue4
+    return eng_ue4.profile
+  when .ue5
+    return eng_ue5.profile
+  when .sdl_love
+    return eng_sdl_love.profile
+  end
+  eng_generic.profile
+end
+
+@[nogc]
+def parse_slug(slug_ptr: Ptr[U8]?, slug_len: Usize) -> EngineKind
+  if slug_ptr == nil or slug_len == 0
+    return EngineKind.generic
+  end
+  if eq_ignore_case(eng_generic.profile.slug.cstr, eng_generic.profile.slug.len, slug_ptr, slug_len)
+    return EngineKind.generic
+  end
+  if eq_ignore_case(eng_unity.profile.slug.cstr, eng_unity.profile.slug.len, slug_ptr, slug_len)
+    return EngineKind.unity
+  end
+  if eq_ignore_case(eng_ue4.profile.slug.cstr, eng_ue4.profile.slug.len, slug_ptr, slug_len)
+    return EngineKind.ue4
+  end
+  if eq_ignore_case(eng_ue5.profile.slug.cstr, eng_ue5.profile.slug.len, slug_ptr, slug_len)
+    return EngineKind.ue5
+  end
+  if eq_ignore_case(eng_sdl_love.profile.slug.cstr, eng_sdl_love.profile.slug.len, slug_ptr, slug_len)
+    return EngineKind.sdl_love
+  end
+  EngineKind.generic
+end

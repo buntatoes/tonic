@@ -1,0 +1,1240 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Windows SAPI 5 ISpRecognizer, ISpRecoContext, and ISpRecoGrammar COM classes.
+
+import "std/sync" as sync
+import "tonic/c_rt" as crt
+import "tonic/com/abi" as abi
+import "tonic/asr/srgs" as srgs
+import "tonic/asr/grammar" as gram
+import "tonic/sapi/state" as state
+import "tonic/sapi/winmm" as winmm
+import "tonic/sapi/notify" as notify
+import "tonic/sapi/result" as result
+import "tonic/sapi/token" as token
+
+@[repr(C)]
+struct SpRecoGrammar
+  lp_vtbl: Ptr[ISpRecoGrammarVtbl]
+  refs: ComRefCount
+  context: Ptr[Void]?
+  grammar_id: U64
+  grammar_state: SpGrammarState
+  rule_active: Bool
+  engine: GrammarRecognizer
+end
+
+@[nogc]
+def create_reco_grammar(ctx: Ptr[Void]?, id: U64) -> Ptr[SpRecoGrammar]?
+  raw = crt.c_calloc(1, sizeof[SpRecoGrammar]())
+  if raw == nil
+    return nil
+  end
+  self_p = raw.as_ptr[SpRecoGrammar]()
+  self_p.lp_vtbl = &g_grammar_vtbl
+  (&self_p.refs.count).store(1)
+  self_p.context = ctx
+  self_p.grammar_id = id
+  self_p.grammar_state = SpGrammarState.spgs_enabled
+  self_p.rule_active = false
+  state.object_created()
+  self_p
+end
+
+@[repr(C)]
+struct SpRecoContext
+  lp_vtbl: Ptr[ISpRecoContextVtbl]
+  refs: ComRefCount
+  recognizer: Ptr[Void]?
+  notify: NotifyState
+  events: EventQueue
+  state: SpContextState
+  max_alternates: U32
+  active_grammar: Ptr[SpRecoGrammar]?
+
+  @[nogc]
+  mut def push_recognition(text_ptr: Ptr[U8]?, text_len: Usize, conf: F32) -> Void
+    rule_s = "cmd"
+    res = result.create_reco_result(self.as_ptr[Void](), text_ptr, text_len, rule_s.cstr, rule_s.len, conf)
+    if res == nil
+      return
+    end
+    ev = SpEvent.zero()
+    ev.e_event_id = SpEventEnum.spei_recognition.to_u16
+    ev.el_param_type = abi.spet_lparam_is_object
+    ev.ul_stream_num = 1
+    ev.l_param = res.to_usize.to_isize
+    (&self.events).push(ev, &self.notify)
+  end
+end
+
+@[nogc]
+def create_reco_context(reco: Ptr[Void]?) -> Ptr[SpRecoContext]?
+  raw = crt.c_calloc(1, sizeof[SpRecoContext]())
+  if raw == nil
+    return nil
+  end
+  self_p = raw.as_ptr[SpRecoContext]()
+  self_p.lp_vtbl = &g_context_vtbl
+  (&self_p.refs.count).store(1)
+  self_p.recognizer = reco
+  if reco != nil
+    unk = reco.as_ptr[IUnknown]()
+    _ = unk.lp_vtbl.add_ref(reco)
+  end
+  (&self_p.events).init_defaults()
+  self_p.state = SpContextState.spcs_enabled
+  self_p.max_alternates = 1
+  state.object_created()
+  self_p
+end
+
+@[repr(C)]
+struct SpRecognizer
+  lp_vtbl: Ptr[ISpRecognizerVtbl]
+  refs: ComRefCount
+  shared_instance: Bool
+  reco_state: SpRecoState
+  last_context: Ptr[SpRecoContext]?
+  capture: WaveInCapture
+  capture_stop: AtomicU32
+  capture_thread_active: AtomicU32
+
+  @[cfg(os = "windows")]
+  @[nogc]
+  mut def start_capture_if_needed() -> Void
+    if !(&self.capture_thread_active).cas(0, 1)
+      return
+    end
+    (&self.capture_stop).store(0)
+    _ = (&self.refs).add_ref()
+    fn_ptr = bitcast[Ptr[Void]](&capture_worker)
+    if !winmm.spawn_thread(fn_ptr, self.as_ptr[Void]())
+      _ = (&self.refs).release()
+      (&self.capture_thread_active).store(0)
+    end
+  end
+
+  @[cfg(not(os = "windows"))]
+  @[nogc]
+  mut def start_capture_if_needed() -> Void
+  end
+
+  @[nogc]
+  mut def stop_capture() -> Void
+    (&self.capture_stop).store(1)
+    (&self.capture).stop()
+  end
+end
+
+@[nogc]
+def create_recognizer(is_shared: Bool) -> Ptr[SpRecognizer]?
+  raw = crt.c_calloc(1, sizeof[SpRecognizer]())
+  if raw == nil
+    return nil
+  end
+  self_p = raw.as_ptr[SpRecognizer]()
+  self_p.lp_vtbl = &g_recognizer_vtbl
+  (&self_p.refs.count).store(1)
+  self_p.shared_instance = is_shared
+  self_p.reco_state = SpRecoState.sprst_active
+  state.object_created()
+  self_p
+end
+
+@[nogc]
+@[callconv("winapi")]
+def capture_worker(param: Ptr[Void]?) -> U32
+  if param == nil
+    return 0
+  end
+  self_p = param.as_ptr[SpRecognizer]()
+  cap_p = &self_p.capture
+
+  if cap_p.start()
+    max_utt_samples: Usize = (winmm.wave_in_sample_rate * 3).to_usize
+    utt_v = crt.c_malloc(max_utt_samples * sizeof[I16]())
+    chunk_v = crt.c_malloc(winmm.wave_in_chunk_samples * sizeof[I16]())
+    if utt_v != nil and chunk_v != nil
+      utt = utt_v.as_ptr[I16]()
+      chunk = chunk_v.as_ptr[I16]()
+      utt_len: Usize = 0
+      in_speech = false
+      silence_chunks: U32 = 0
+      noise_floor: F32 = 300.0
+
+      while (&self_p.capture_stop).load() == 0
+        got = cap_p.read_chunk(chunk, winmm.wave_in_chunk_samples, 120)
+        if got == 0
+          next
+        end
+        sum_abs: F64 = 0.0
+        i: Usize = 0
+        while i < got
+          v = chunk[i].to_i32
+          if v < 0
+            sum_abs = sum_abs + (-v).to_f64
+          else
+            sum_abs = sum_abs + v.to_f64
+          end
+          i += 1
+        end
+        avg_abs = (sum_abs / got.to_f64).to_f32
+        thresh: F32 = 500.0
+        if noise_floor * 2.4 > thresh
+          thresh = noise_floor * 2.4
+        end
+
+        if avg_abs >= thresh
+          in_speech = true
+          silence_chunks = 0
+          take = got
+          if utt_len + take > max_utt_samples
+            take = max_utt_samples - utt_len
+          end
+          if take > 0
+            _ = crt.c_memcpy(utt.offset(utt_len.to_isize).as_ptr[Void](), chunk.as_ptr[Void](), take * sizeof[I16]())
+            utt_len += take
+          end
+        elsif in_speech
+          silence_chunks += 1
+          if silence_chunks >= 4 or utt_len >= max_utt_samples
+            ctx = self_p.last_context
+            if utt_len >= 3200 and ctx != nil
+              g_obj = ctx.active_grammar
+              if ctx.state == SpContextState.spcs_enabled and g_obj != nil
+                eng_p = &g_obj.engine
+                pg_p = &eng_p.grammar
+                if g_obj.rule_active and g_obj.grammar_state != SpGrammarState.spgs_disabled and pg_p.count > 0
+                  m = eng_p.recognize_pcm16(utt, utt_len, winmm.wave_in_sample_rate, 0.30)
+                  if m.matched
+                    ph_p = &pg_p.phrases[m.phrase_idx]
+                    ctx.push_recognition(&ph_p.text[0], ph_p.len, m.confidence)
+                  end
+                end
+              end
+            end
+            utt_len = 0
+            in_speech = false
+            silence_chunks = 0
+          end
+        else
+          noise_floor = noise_floor * 0.92 + avg_abs * 0.08
+        end
+      end
+    end
+    if chunk_v != nil
+      crt.c_free(chunk_v)
+    end
+    if utt_v != nil
+      crt.c_free(utt_v)
+    end
+  end
+
+  cap_p.stop()
+  (&self_p.capture_thread_active).store(0)
+  _ = self_p.lp_vtbl.release(param)
+  0
+end
+
+# ISpRecoGrammar vtable methods
+@[nogc]
+@[callconv("winapi")]
+def gram_qi(raw: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil or riid == nil
+    return abi.hr_e_pointer
+  end
+  ppv.* = nil
+  if abi.guid_eql(riid, &abi.iid_iunknown) or abi.guid_eql(riid, &abi.iid_isp_grammar_builder) or abi.guid_eql(riid, &abi.iid_isp_reco_grammar)
+    ppv.* = raw
+    _ = gram_add_ref(raw)
+    return abi.hr_s_ok
+  end
+  abi.hr_e_nointerface
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_add_ref(raw: Ptr[Void]?) -> U32
+  if raw == nil
+    return 0
+  end
+  self_p = raw.as_ptr[SpRecoGrammar]()
+  (&self_p.refs).add_ref()
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_release(raw: Ptr[Void]?) -> U32
+  if raw == nil
+    return 0
+  end
+  self_p = raw.as_ptr[SpRecoGrammar]()
+  r = (&self_p.refs).release()
+  if r == 0
+    (&self_p.engine).release()
+    state.object_destroyed()
+    crt.c_free(raw)
+  end
+  r
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_reset(raw: Ptr[Void]?, new_lang: U16) -> I32
+  _ = new_lang
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoGrammar]()
+  eng_p = &self_p.engine
+  (&eng_p.grammar).count = 0
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_get_rule(raw: Ptr[Void]?, rn: Ptr[U16]?, rid: U32, attr: U32, create_f: I32, ph_state: Ptr[Ptr[Void]?]?) -> I32
+  _ = raw
+  _ = rn
+  _ = rid
+  _ = attr
+  _ = create_f
+  if ph_state != nil
+    one: Usize = 1
+    ph_state.* = bitcast[Ptr[Void]](one)
+  end
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_clear_rule(raw: Ptr[Void]?, st: Ptr[Void]?) -> I32
+  _ = raw
+  _ = st
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_create_state(raw: Ptr[Void]?, st: Ptr[Void]?, ph_state: Ptr[Ptr[Void]?]?) -> I32
+  _ = raw
+  _ = st
+  if ph_state != nil
+    two: Usize = 2
+    ph_state.* = bitcast[Ptr[Void]](two)
+  end
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_add_word(raw: Ptr[Void]?, h_from: Ptr[Void]?, h_to: Ptr[Void]?, psz: Ptr[U16]?, sep: Ptr[U16]?, wt: I32, weight: F32, prop: Ptr[Void]?) -> I32
+  _ = h_from
+  _ = h_to
+  _ = sep
+  _ = wt
+  _ = weight
+  _ = prop
+  if raw == nil or psz == nil
+    return abi.hr_s_ok
+  end
+  self_p = raw.as_ptr[SpRecoGrammar]()
+  buf = StaticArray[U8, 128].zero()
+  n = winmm.utf16z_to_utf8_buf(psz, &buf[0], 128)
+  if n > 0
+    eng_p = &self_p.engine
+    _ = (&eng_p.grammar).add_phrase(&buf[0], n)
+  end
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_add_rule_trans(raw: Ptr[Void]?, a: Ptr[Void]?, b: Ptr[Void]?, c: Ptr[Void]?, w: F32, p: Ptr[Void]?) -> I32
+  _ = raw
+  _ = a
+  _ = b
+  _ = c
+  _ = w
+  _ = p
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_add_res(raw: Ptr[Void]?, st: Ptr[Void]?, rn: Ptr[U16]?, rv: Ptr[U16]?) -> I32
+  _ = raw
+  _ = st
+  _ = rn
+  _ = rv
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_commit(raw: Ptr[Void]?, resv: U32) -> I32
+  _ = resv
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoGrammar]()
+  eng_p = &self_p.engine
+  if (&eng_p.grammar).count > 0
+    _ = eng_p.build_templates()
+  end
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_get_id(raw: Ptr[Void]?, p_id: Ptr[U64]?) -> I32
+  if raw == nil or p_id == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoGrammar]()
+  p_id.* = self_p.grammar_id
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_get_ctx(raw: Ptr[Void]?, pp_ctx: Ptr[Ptr[Void]?]?) -> I32
+  if raw == nil or pp_ctx == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoGrammar]()
+  ctx = self_p.context
+  pp_ctx.* = ctx
+  if ctx != nil
+    unk = ctx.as_ptr[IUnknown]()
+    _ = unk.lp_vtbl.add_ref(ctx)
+  end
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_load_file(raw: Ptr[Void]?, path_w: Ptr[U16]?, opts: I32) -> I32
+  _ = opts
+  if raw == nil or path_w == nil
+    return abi.hr_e_invalidarg
+  end
+  len: Usize = 0
+  bytes = winmm.read_file_utf16_alloc(path_w, 1048576, &len)
+  if bytes == nil
+    return abi.hr_e_fail
+  end
+  self_p = raw.as_ptr[SpRecoGrammar]()
+  eng_p = &self_p.engine
+  ok = srgs.parse_grammar_bytes(bytes, len, &eng_p.grammar)
+  crt.c_free(bytes.as_ptr[Void]())
+  if !ok
+    return abi.hr_e_fail
+  end
+  _ = eng_p.build_templates()
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_load_obj(raw: Ptr[Void]?, rcid: Ptr[Guid]?, gn: Ptr[U16]?, opts: I32) -> I32
+  _ = raw
+  _ = rcid
+  _ = gn
+  _ = opts
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_load_res(raw: Ptr[Void]?, hmod: Ptr[Void]?, rn: Ptr[U16]?, rt: Ptr[U16]?, lang: U16, opts: I32) -> I32
+  _ = raw
+  _ = hmod
+  _ = rn
+  _ = rt
+  _ = lang
+  _ = opts
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_load_mem(raw: Ptr[Void]?, p_gram: Ptr[Void]?, opts: I32) -> I32
+  _ = opts
+  if raw == nil or p_gram == nil
+    return abi.hr_e_invalidarg
+  end
+  p = p_gram.as_ptr[U8]()
+  len: Usize = 0
+  while len < 262144 and p[len] != 0
+    len += 1
+  end
+  self_p = raw.as_ptr[SpRecoGrammar]()
+  eng_p = &self_p.engine
+  if !srgs.parse_grammar_bytes(p, len, &eng_p.grammar)
+    return abi.hr_e_fail
+  end
+  _ = eng_p.build_templates()
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_load_prop(raw: Ptr[Void]?, g: Ptr[Guid]?, sp: Ptr[U16]?, dp: Ptr[Void]?, cb: U32, opts: I32) -> I32
+  _ = raw
+  _ = g
+  _ = sp
+  _ = dp
+  _ = cb
+  _ = opts
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_set_rule_state(raw: Ptr[Void]?, nm: Ptr[U16]?, resv: Ptr[Void]?, st: SpRuleState) -> I32
+  _ = nm
+  _ = resv
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoGrammar]()
+  self_p.rule_active = (st != SpRuleState.sprs_inactive)
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_set_rule_id_state(raw: Ptr[Void]?, rid: U32, st: SpRuleState) -> I32
+  _ = rid
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoGrammar]()
+  self_p.rule_active = (st != SpRuleState.sprs_inactive)
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_load_dict(raw: Ptr[Void]?, topic: Ptr[U16]?, opts: I32) -> I32
+  _ = raw
+  _ = topic
+  _ = opts
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_unload_dict(raw: Ptr[Void]?) -> I32
+  _ = raw
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_set_dict_state(raw: Ptr[Void]?, st: SpRuleState) -> I32
+  _ = raw
+  _ = st
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_set_word_seq(raw: Ptr[Void]?, txt: Ptr[U16]?, cch: U32, info: Ptr[Void]?) -> I32
+  _ = raw
+  _ = txt
+  _ = cch
+  _ = info
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_set_text_sel(raw: Ptr[Void]?, info: Ptr[Void]?) -> I32
+  _ = raw
+  _ = info
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_is_pron(raw: Ptr[Void]?, word: Ptr[U16]?, p_out: Ptr[I32]?) -> I32
+  _ = raw
+  _ = word
+  if p_out != nil
+    p_out.* = 1
+  end
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_set_state(raw: Ptr[Void]?, st: SpGrammarState) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoGrammar]()
+  self_p.grammar_state = st
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_save_cmd(raw: Ptr[Void]?, strm: Ptr[Void]?, err_txt: Ptr[Ptr[U16]?]?) -> I32
+  _ = raw
+  _ = strm
+  _ = err_txt
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def gram_get_state(raw: Ptr[Void]?, p_st: Ptr[SpGrammarState]?) -> I32
+  if raw == nil or p_st == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoGrammar]()
+  p_st.* = self_p.grammar_state
+  abi.hr_s_ok
+end
+
+# ISpRecoContext vtable methods
+@[nogc]
+@[callconv("winapi")]
+def ctx_qi(raw: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil or riid == nil
+    return abi.hr_e_pointer
+  end
+  ppv.* = nil
+  if abi.guid_eql(riid, &abi.iid_iunknown) or abi.guid_eql(riid, &abi.iid_isp_notify_source) or abi.guid_eql(riid, &abi.iid_isp_event_source) or abi.guid_eql(riid, &abi.iid_isp_reco_context)
+    ppv.* = raw
+    _ = ctx_add_ref(raw)
+    return abi.hr_s_ok
+  end
+  abi.hr_e_nointerface
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_add_ref(raw: Ptr[Void]?) -> U32
+  if raw == nil
+    return 0
+  end
+  self_p = raw.as_ptr[SpRecoContext]()
+  (&self_p.refs).add_ref()
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_release(raw: Ptr[Void]?) -> U32
+  if raw == nil
+    return 0
+  end
+  self_p = raw.as_ptr[SpRecoContext]()
+  r = (&self_p.refs).release()
+  if r == 0
+    (&self_p.notify).deinit()
+    reco = self_p.recognizer
+    if reco != nil
+      unk = reco.as_ptr[IUnknown]()
+      _ = unk.lp_vtbl.release(reco)
+    end
+    state.object_destroyed()
+    crt.c_free(raw)
+  end
+  r
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_set_notify_sink(raw: Ptr[Void]?, s: Ptr[Void]?) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoContext]()
+  (&self_p.notify).set_notify_sink(s)
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_set_notify_win_msg(raw: Ptr[Void]?, h: Ptr[Void]?, m: U32, wp: Usize, lp: Isize) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoContext]()
+  (&self_p.notify).set_notify_window_message(h, m, wp, lp)
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_set_notify_cb_fn(raw: Ptr[Void]?, f: Ptr[Void]?, wp: Usize, lp: Isize) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoContext]()
+  (&self_p.notify).set_notify_callback_function(f, wp, lp)
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_set_notify_cb_if(raw: Ptr[Void]?, cb: Ptr[Void]?, wp: Usize, lp: Isize) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoContext]()
+  (&self_p.notify).set_notify_callback_interface(cb, wp, lp)
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_set_notify_win32_ev(raw: Ptr[Void]?) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoContext]()
+  (&self_p.notify).set_notify_win32_event()
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_wait_notify(raw: Ptr[Void]?, ms: U32) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoContext]()
+  (&self_p.notify).wait_for_notify_event(ms)
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_get_notify_handle(raw: Ptr[Void]?) -> Ptr[Void]?
+  if raw == nil
+    return nil
+  end
+  self_p = raw.as_ptr[SpRecoContext]()
+  (&self_p.notify).get_notify_event_handle()
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_set_interest(raw: Ptr[Void]?, ev_i: U64, q_i: U64) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoContext]()
+  (&self_p.events).set_interest(ev_i, q_i)
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_get_events(raw: Ptr[Void]?, c: U32, arr: Ptr[SpEvent]?, p_got: Ptr[U32]?) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoContext]()
+  (&self_p.events).get_events(c, arr, p_got)
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_get_info(raw: Ptr[Void]?, p_info: Ptr[SpEventSourceInfo]?) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoContext]()
+  (&self_p.events).get_info(p_info)
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_get_recognizer(raw: Ptr[Void]?, pp_reco: Ptr[Ptr[Void]?]?) -> I32
+  if raw == nil or pp_reco == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoContext]()
+  reco = self_p.recognizer
+  pp_reco.* = reco
+  if reco != nil
+    unk = reco.as_ptr[IUnknown]()
+    _ = unk.lp_vtbl.add_ref(reco)
+  end
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_create_grammar(raw: Ptr[Void]?, id: U64, pp_gram: Ptr[Ptr[Void]?]?) -> I32
+  if raw == nil or pp_gram == nil
+    return abi.hr_e_pointer
+  end
+  g = create_reco_grammar(raw, id)
+  if g != nil
+    self_p = raw.as_ptr[SpRecoContext]()
+    self_p.active_grammar = g
+    pp_gram.* = g.as_ptr[Void]()
+    return abi.hr_s_ok
+  end
+  pp_gram.* = nil
+  abi.hr_e_outofmemory
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_get_status(raw: Ptr[Void]?, p_st: Ptr[SpRecoContextStatus]?) -> I32
+  _ = raw
+  if p_st == nil
+    return abi.hr_e_pointer
+  end
+  _ = crt.c_memset(p_st.as_ptr[Void](), 0, sizeof[SpRecoContextStatus]())
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_get_max_alt(raw: Ptr[Void]?, p: Ptr[U32]?) -> I32
+  if raw == nil or p == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoContext]()
+  p.* = self_p.max_alternates
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_set_max_alt(raw: Ptr[Void]?, c: U32) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoContext]()
+  self_p.max_alternates = c
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_set_audio_opts(raw: Ptr[Void]?, o: I32, g: Ptr[Guid]?, wf: Ptr[WaveFormatEx]?) -> I32
+  _ = raw
+  _ = o
+  _ = g
+  _ = wf
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_get_audio_opts(raw: Ptr[Void]?, p_o: Ptr[I32]?, g: Ptr[Guid]?, pp_wf: Ptr[Ptr[WaveFormatEx]?]?) -> I32
+  _ = raw
+  _ = g
+  _ = pp_wf
+  if p_o != nil
+    p_o.* = 0
+  end
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_deser_res(raw: Ptr[Void]?, s: Ptr[Void]?, pp: Ptr[Ptr[Void]?]?) -> I32
+  _ = raw
+  _ = s
+  if pp != nil
+    pp.* = nil
+  end
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_bookmark(raw: Ptr[Void]?, o: I32, pos: U64, lp: Isize) -> I32
+  _ = raw
+  _ = o
+  _ = pos
+  _ = lp
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_set_adapt(raw: Ptr[Void]?, d: Ptr[U16]?, cch: U32) -> I32
+  _ = raw
+  _ = d
+  _ = cch
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_pause_resume(raw: Ptr[Void]?, resv: U32) -> I32
+  _ = raw
+  _ = resv
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_set_voice(raw: Ptr[Void]?, v: Ptr[Void]?, allow: I32) -> I32
+  _ = raw
+  _ = v
+  _ = allow
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_get_out_ptr(raw: Ptr[Void]?, pp: Ptr[Ptr[Void]?]?) -> I32
+  _ = raw
+  if pp != nil
+    pp.* = nil
+  end
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_set_purge(raw: Ptr[Void]?, ev_i: U64) -> I32
+  _ = raw
+  _ = ev_i
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_get_purge(raw: Ptr[Void]?, p: Ptr[U64]?) -> I32
+  _ = raw
+  if p != nil
+    p.* = 0
+  end
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_set_state(raw: Ptr[Void]?, st: SpContextState) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoContext]()
+  self_p.state = st
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def ctx_get_state(raw: Ptr[Void]?, p_st: Ptr[SpContextState]?) -> I32
+  if raw == nil or p_st == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoContext]()
+  p_st.* = self_p.state
+  abi.hr_s_ok
+end
+
+# ISpRecognizer vtable methods
+@[nogc]
+@[callconv("winapi")]
+def rec_qi(raw: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil or riid == nil
+    return abi.hr_e_pointer
+  end
+  ppv.* = nil
+  if abi.guid_eql(riid, &abi.iid_iunknown) or abi.guid_eql(riid, &abi.iid_isp_properties) or abi.guid_eql(riid, &abi.iid_isp_recognizer)
+    ppv.* = raw
+    _ = rec_add_ref(raw)
+    return abi.hr_s_ok
+  end
+  abi.hr_e_nointerface
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_add_ref(raw: Ptr[Void]?) -> U32
+  if raw == nil
+    return 0
+  end
+  self_p = raw.as_ptr[SpRecognizer]()
+  (&self_p.refs).add_ref()
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_release(raw: Ptr[Void]?) -> U32
+  if raw == nil
+    return 0
+  end
+  self_p = raw.as_ptr[SpRecognizer]()
+  r = (&self_p.refs).release()
+  if r == 0
+    self_p.stop_capture()
+    state.object_destroyed()
+    crt.c_free(raw)
+  end
+  r
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_set_prop_num(raw: Ptr[Void]?, n: Ptr[U16]?, v: I32) -> I32
+  _ = raw
+  _ = n
+  _ = v
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_get_prop_num(raw: Ptr[Void]?, n: Ptr[U16]?, p: Ptr[I32]?) -> I32
+  _ = raw
+  _ = n
+  if p != nil
+    p.* = 0
+  end
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_set_prop_str(raw: Ptr[Void]?, n: Ptr[U16]?, v: Ptr[U16]?) -> I32
+  _ = raw
+  _ = n
+  _ = v
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_get_prop_str(raw: Ptr[Void]?, n: Ptr[U16]?, pp: Ptr[Ptr[U16]?]?) -> I32
+  _ = raw
+  _ = n
+  if pp != nil
+    pp.* = nil
+  end
+  abi.hr_sperr_not_found
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_set_reco(raw: Ptr[Void]?, tok: Ptr[Void]?) -> I32
+  _ = raw
+  _ = tok
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_get_reco(raw: Ptr[Void]?, pp: Ptr[Ptr[Void]?]?) -> I32
+  _ = raw
+  if pp == nil
+    return abi.hr_e_pointer
+  end
+  tok = token.create_default_token(true)
+  if tok != nil
+    pp.* = tok.as_ptr[Void]()
+    return abi.hr_s_ok
+  end
+  pp.* = nil
+  abi.hr_e_outofmemory
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_set_input(raw: Ptr[Void]?, inp: Ptr[Void]?, allow: I32) -> I32
+  _ = raw
+  _ = inp
+  _ = allow
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_get_out_token(raw: Ptr[Void]?, pp: Ptr[Ptr[Void]?]?) -> I32
+  _ = raw
+  if pp != nil
+    pp.* = nil
+  end
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_create_context(raw: Ptr[Void]?, pp_ctx: Ptr[Ptr[Void]?]?) -> I32
+  if raw == nil or pp_ctx == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecognizer]()
+  ctx = create_reco_context(raw)
+  if ctx == nil
+    pp_ctx.* = nil
+    return abi.hr_e_outofmemory
+  end
+  self_p.last_context = ctx
+  pp_ctx.* = ctx.as_ptr[Void]()
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_set_profile(raw: Ptr[Void]?, p: Ptr[Void]?) -> I32
+  _ = raw
+  _ = p
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_is_shared(raw: Ptr[Void]?) -> I32
+  if raw == nil
+    return abi.hr_s_false
+  end
+  self_p = raw.as_ptr[SpRecognizer]()
+  if self_p.shared_instance
+    return abi.hr_s_ok
+  end
+  abi.hr_s_false
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_get_state(raw: Ptr[Void]?, p_st: Ptr[SpRecoState]?) -> I32
+  if raw == nil or p_st == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecognizer]()
+  p_st.* = self_p.reco_state
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_set_state(raw: Ptr[Void]?, st: SpRecoState) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecognizer]()
+  self_p.reco_state = st
+  if st == SpRecoState.sprst_active or st == SpRecoState.sprst_active_always
+    self_p.start_capture_if_needed()
+  else
+    self_p.stop_capture()
+  end
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_get_status(raw: Ptr[Void]?, p_st: Ptr[SpRecognizerStatus]?) -> I32
+  _ = raw
+  if p_st == nil
+    return abi.hr_e_pointer
+  end
+  _ = crt.c_memset(p_st.as_ptr[Void](), 0, sizeof[SpRecognizerStatus]())
+  p_st.clsid_engine = abi.clsid_sp_inproc_recognizer
+  p_st.c_lang_ids = 1
+  p_st.a_lang_id[0] = 0x0409
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_get_format(raw: Ptr[Void]?, wft: I32, p_id: Ptr[Guid]?, pp_wf: Ptr[Ptr[WaveFormatEx]?]?) -> I32
+  _ = raw
+  _ = wft
+  if p_id != nil
+    p_id.* = Guid.zero()
+  end
+  if pp_wf != nil
+    pp_wf.* = nil
+  end
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_is_ui_sup(raw: Ptr[Void]?, ui: Ptr[U16]?, ex: Ptr[Void]?, cb: U32, pf: Ptr[I32]?) -> I32
+  _ = raw
+  _ = ui
+  _ = ex
+  _ = cb
+  if pf != nil
+    pf.* = abi.dll_false
+  end
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_disp_ui(raw: Ptr[Void]?, hwnd: Ptr[Void]?, title: Ptr[U16]?, ui: Ptr[U16]?, ex: Ptr[Void]?, cb: U32) -> I32
+  _ = raw
+  _ = hwnd
+  _ = title
+  _ = ui
+  _ = ex
+  _ = cb
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def rec_emulate(raw: Ptr[Void]?, p_phrase: Ptr[Void]?) -> I32
+  if raw == nil or p_phrase == nil
+    return abi.hr_e_invalidarg
+  end
+  self_p = raw.as_ptr[SpRecognizer]()
+  ctx = self_p.last_context
+  if ctx == nil
+    return abi.hr_sperr_uninitialized
+  end
+  ph = p_phrase.as_ptr[IUnknown]()
+  phrase_obj: Ptr[Void]? = nil
+  if ph.lp_vtbl.query_interface(p_phrase, &abi.iid_isp_phrase, &phrase_obj) != abi.hr_s_ok or phrase_obj == nil
+    return abi.hr_e_nointerface
+  end
+  sp_phrase = phrase_obj.as_ptr[SpRecoResult]()
+  txt: Ptr[U16]? = nil
+  _ = sp_phrase.lp_vtbl.get_text(phrase_obj, 0, abi.sp_getwholephrase, abi.dll_true, &txt, nil)
+  _ = sp_phrase.lp_vtbl.release(phrase_obj)
+  if txt == nil
+    return abi.hr_e_fail
+  end
+  buf = StaticArray[U8, 256].zero()
+  n = winmm.utf16z_to_utf8_buf(txt, &buf[0], 256)
+  winmm.co_task_mem_free(txt.as_ptr[Void]())
+  ctx.push_recognition(&buf[0], n, 0.99)
+  abi.hr_s_ok
+end
+
+const g_grammar_vtbl: ISpRecoGrammarVtbl = ISpRecoGrammarVtbl.new(
+  &gram_qi, &gram_add_ref, &gram_release,
+  &gram_reset, &gram_get_rule, &gram_clear_rule, &gram_create_state,
+  &gram_add_word, &gram_add_rule_trans, &gram_add_res, &gram_commit,
+  &gram_get_id, &gram_get_ctx, &gram_load_file, &gram_load_obj,
+  &gram_load_res, &gram_load_mem, &gram_load_prop, &gram_set_rule_state,
+  &gram_set_rule_id_state, &gram_load_dict, &gram_unload_dict, &gram_set_dict_state,
+  &gram_set_word_seq, &gram_set_text_sel, &gram_is_pron, &gram_set_state,
+  &gram_save_cmd, &gram_get_state
+)
+
+const g_context_vtbl: ISpRecoContextVtbl = ISpRecoContextVtbl.new(
+  &ctx_qi, &ctx_add_ref, &ctx_release,
+  &ctx_set_notify_sink, &ctx_set_notify_win_msg, &ctx_set_notify_cb_fn, &ctx_set_notify_cb_if,
+  &ctx_set_notify_win32_ev, &ctx_wait_notify, &ctx_get_notify_handle,
+  &ctx_set_interest, &ctx_get_events, &ctx_get_info,
+  &ctx_get_recognizer, &ctx_create_grammar, &ctx_get_status,
+  &ctx_get_max_alt, &ctx_set_max_alt, &ctx_set_audio_opts, &ctx_get_audio_opts,
+  &ctx_deser_res, &ctx_bookmark, &ctx_set_adapt, &ctx_pause_resume,
+  &ctx_pause_resume, &ctx_set_voice, &ctx_get_out_ptr, &ctx_set_purge,
+  &ctx_get_purge, &ctx_set_state, &ctx_get_state
+)
+
+const g_recognizer_vtbl: ISpRecognizerVtbl = ISpRecognizerVtbl.new(
+  &rec_qi, &rec_add_ref, &rec_release,
+  &rec_set_prop_num, &rec_get_prop_num, &rec_set_prop_str, &rec_get_prop_str,
+  &rec_set_reco, &rec_get_reco, &rec_set_input, &rec_get_out_token,
+  &rec_get_out_token, &rec_create_context, &rec_get_reco, &rec_set_profile,
+  &rec_is_shared, &rec_get_state, &rec_set_state, &rec_get_status,
+  &rec_get_format, &rec_is_ui_sup, &rec_disp_ui, &rec_emulate
+)

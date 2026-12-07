@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Windows PE sapi.dll COM entry points (x86_64-windows, i386-windows, aarch64-windows).
+
+import "tonic/com/abi" as abi
+import "tonic/sapi/state" as state
+import "tonic/sapi/voice" as voice
+
+@[nogc]
+@[callconv("winapi")]
+@[export("DllMain")]
+def dll_main(hinst: Ptr[Void]?, reason: U32, reserved: Ptr[Void]?) -> I32
+  _ = hinst
+  _ = reason
+  _ = reserved
+  abi.dll_true
+end
+
+@[nogc]
+@[callconv("winapi")]
+@[export("DllGetClassObject")]
+def dll_get_class_object(rclsid: Ptr[Guid]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  voice.get_class_object(rclsid, riid, ppv)
+end
+
+@[nogc]
+@[callconv("winapi")]
+@[export("DllCanUnloadNow")]
+def dll_can_unload_now() -> I32
+  if state.can_unload_now()
+    return abi.hr_s_ok
+  end
+  abi.hr_s_false
+end
+
+@[nogc]
+@[callconv("winapi")]
+@[export("DllRegisterServer")]
+def dll_register_server() -> I32
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+@[export("DllUnregisterServer")]
+def dll_unregister_server() -> I32
+  abi.hr_s_ok
+end

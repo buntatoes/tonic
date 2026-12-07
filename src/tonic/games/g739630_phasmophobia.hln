@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "tonic/games/types" as types
+
+const appid: String = "739630"
+const name: String = "Phasmophobia"
+const exe: String = "Phasmophobia.exe"
+const engine: EngineKind = EngineKind.unity
+const status: GameStatus = GameStatus.playable
+
+const profile: GameProfile = GameProfile.new(
+  "739630",
+  "Phasmophobia",
+  "Phasmophobia.exe",
+  EngineKind.unity,
+  GameStatus.playable,
+  PolicyOverrides.new(false, false, false, false)
+)

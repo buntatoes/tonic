@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "tonic/games/types" as types
+
+const appid: String = "548430"
+const name: String = "Deep Rock Galactic"
+const exe: String = "FSD-Win64-Shipping.exe"
+const engine: EngineKind = EngineKind.ue4
+const status: GameStatus = GameStatus.playable
+
+const profile: GameProfile = GameProfile.new(
+  "548430",
+  "Deep Rock Galactic",
+  "FSD-Win64-Shipping.exe",
+  EngineKind.ue4,
+  GameStatus.playable,
+  PolicyOverrides.new(false, false, false, false)
+)

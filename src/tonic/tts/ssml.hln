@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Lightweight W3C SSML and SAPI 5 XML prosody and break segment parser.
+
+import "tonic/c_rt" as crt
+import "tonic/tts/synth" as synth
+
+@[nogc]
+def starts_with_icase(s_ptr: Ptr[U8], s_len: Usize, p_ptr: Ptr[U8], p_len: Usize) -> Bool
+  if s_len < p_len
+    return false
+  end
+  i: Usize = 0
+  while i < p_len
+    a = s_ptr[i]
+    b = p_ptr[i]
+    if a >= 65 and a <= 90
+      a = (a + 32).to_u8
+    end
+    if b >= 65 and b <= 90
+      b = (b + 32).to_u8
+    end
+    if a != b
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def find_substr_icase(h_ptr: Ptr[U8], h_len: Usize, n_ptr: Ptr[U8], n_len: Usize) -> I64
+  if n_len == 0 or h_len < n_len
+    return -1
+  end
+  limit = h_len - n_len
+  i: Usize = 0
+  while i <= limit
+    if starts_with_icase(h_ptr.offset(i.to_isize), h_len - i, n_ptr, n_len)
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def parse_time_ms(tag_ptr: Ptr[U8], tag_len: Usize) -> U32
+  kw_time = "time="
+  kw_msec = "msec="
+  pos = find_substr_icase(tag_ptr, tag_len, kw_time.cstr, kw_time.len)
+  if pos < 0
+    pos = find_substr_icase(tag_ptr, tag_len, kw_msec.cstr, kw_msec.len)
+  end
+  if pos < 0
+    return 200
+  end
+  i = pos.to_usize + 5
+  if i < tag_len and (tag_ptr[i] == 34 or tag_ptr[i] == 39)
+    i += 1
+  end
+  num = StaticArray[U8, 16].zero()
+  k: Usize = 0
+  while i < tag_len and tag_ptr[i] >= 48 and tag_ptr[i] <= 57 and k < 15
+    num[k] = tag_ptr[i]
+    k += 1
+    i += 1
+  end
+  if k == 0
+    return 200
+  end
+  val = crt.c_atoi(&num[0])
+  if val < 0
+    val = 0
+  end
+  val.to_u32
+end
+
+# Synthesizes plain text or SSML/SAPI XML markup into out_buf.
+@[nogc]
+def synthesize_ssml_or_text_pcm16(input_ptr: Ptr[U8]?, input_len: Usize, base_cfg: SynthConfig, out_buf: Ptr[PcmBuffer]) -> Bool
+  if input_ptr == nil or input_len == 0
+    return true
+  end
+
+  cfg = base_cfg
+  i: Usize = 0
+  text_start: Usize = 0
+
+  kw_break = "break"
+  kw_silence = "silence"
+  kw_prosody = "prosody"
+  kw_end_prosody = "/prosody"
+  kw_ph_dq = "pitch=\"high\""
+  kw_ph_sq = "pitch='high'"
+  kw_pl_dq = "pitch=\"low\""
+  kw_pl_sq = "pitch='low'"
+
+  while i < input_len
+    if input_ptr[i] == 60
+      if i > text_start
+        if !synth.synthesize_text_pcm16(input_ptr.offset(text_start.to_isize), i - text_start, cfg, out_buf)
+          return false
+        end
+      end
+      tag_end = i + 1
+      while tag_end < input_len and input_ptr[tag_end] != 62
+        tag_end += 1
+      end
+      if tag_end >= input_len
+        text_start = i
+        break
+      end
+      tag_ptr = input_ptr.offset((i + 1).to_isize)
+      tag_len = tag_end - (i + 1)
+      if starts_with_icase(tag_ptr, tag_len, kw_break.cstr, kw_break.len) or starts_with_icase(tag_ptr, tag_len, kw_silence.cstr, kw_silence.len)
+        if !out_buf.append_silence_ms(parse_time_ms(tag_ptr, tag_len))
+          return false
+        end
+      elsif starts_with_icase(tag_ptr, tag_len, kw_prosody.cstr, kw_prosody.len)
+        if find_substr_icase(tag_ptr, tag_len, kw_ph_dq.cstr, kw_ph_dq.len) >= 0 or find_substr_icase(tag_ptr, tag_len, kw_ph_sq.cstr, kw_ph_sq.len) >= 0
+          cfg.pitch_scale = 1.25
+        elsif find_substr_icase(tag_ptr, tag_len, kw_pl_dq.cstr, kw_pl_dq.len) >= 0 or find_substr_icase(tag_ptr, tag_len, kw_pl_sq.cstr, kw_pl_sq.len) >= 0
+          cfg.pitch_scale = 0.80
+        end
+      elsif starts_with_icase(tag_ptr, tag_len, kw_end_prosody.cstr, kw_end_prosody.len)
+        cfg.pitch_scale = base_cfg.pitch_scale
+      end
+      i = tag_end + 1
+      text_start = i
+      next
+    end
+    i += 1
+  end
+
+  if text_start < input_len
+    if !synth.synthesize_text_pcm16(input_ptr.offset(text_start.to_isize), input_len - text_start, cfg, out_buf)
+      return false
+    end
+  end
+  true
+end

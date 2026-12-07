@@ -1,0 +1,720 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Windows SAPI 5 ISpObjectTokenCategory, ISpObjectToken, and IEnumSpObjectTokens.
+
+import "std/sync" as sync
+import "tonic/c_rt" as crt
+import "tonic/com/abi" as abi
+import "tonic/sapi/state" as state
+import "tonic/sapi/winmm" as winmm
+
+const tonic_voice_token_id: String = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\TonicEnglish"
+const tonic_reco_token_id: String = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Recognizers\\Tokens\\TonicEnglish"
+const tonic_voice_cat_id: String = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices"
+const tonic_voice_name: String = "Tonic English"
+
+@[nogc]
+def eq_ascii_icase(a_ptr: Ptr[U8], a_len: Usize, b_ptr: Ptr[U8], b_len: Usize) -> Bool
+  if a_len != b_len
+    return false
+  end
+  i: Usize = 0
+  while i < a_len
+    ca = a_ptr[i]
+    cb = b_ptr[i]
+    if ca >= 65 and ca <= 90
+      ca = (ca + 32).to_u8
+    end
+    if cb >= 65 and cb <= 90
+      cb = (cb + 32).to_u8
+    end
+    if ca != cb
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[repr(C)]
+struct SpObjectToken
+  lp_vtbl: Ptr[ISpObjectTokenVtbl]
+  refs: ComRefCount
+  id_buf: StaticArray[U8, 256]
+  id_len: Usize
+  is_recognizer: Bool
+end
+
+@[repr(C)]
+struct SpObjectTokenEnum
+  lp_vtbl: Ptr[IEnumSpObjectTokensVtbl]
+  refs: ComRefCount
+  cursor: U32
+  is_recognizer: Bool
+end
+
+@[repr(C)]
+struct SpObjectTokenCategory
+  lp_vtbl: Ptr[ISpObjectTokenCategoryVtbl]
+  refs: ComRefCount
+  cat_buf: StaticArray[U8, 256]
+  cat_len: Usize
+
+  @[nogc]
+  mut def is_reco_category() -> Bool
+    len = self.cat_len
+    if len < 10
+      return false
+    end
+    kw = "Recognizer"
+    buf_p = &self.cat_buf[0]
+    i: Usize = 0
+    while i + 10 <= len
+      if eq_ascii_icase(buf_p.offset(i.to_isize), 10, kw.cstr, kw.len)
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+end
+
+@[nogc]
+def create_default_token(reco: Bool) -> Ptr[SpObjectToken]?
+  raw = crt.c_calloc(1, sizeof[SpObjectToken]())
+  if raw == nil
+    return nil
+  end
+  self_p = raw.as_ptr[SpObjectToken]()
+  self_p.lp_vtbl = &g_token_vtbl
+  (&self_p.refs.count).store(1)
+  self_p.is_recognizer = reco
+  src = tonic_voice_token_id
+  if reco
+    src = tonic_reco_token_id
+  end
+  n = src.len
+  if n > 255
+    n = 255
+  end
+  self_p.id_len = n
+  _ = crt.c_memcpy((&self_p.id_buf[0]).as_ptr[Void](), src.cstr.as_ptr[Void](), n)
+  state.object_created()
+  self_p
+end
+
+@[nogc]
+def create_token_enum(reco: Bool) -> Ptr[SpObjectTokenEnum]?
+  raw = crt.c_calloc(1, sizeof[SpObjectTokenEnum]())
+  if raw == nil
+    return nil
+  end
+  self_p = raw.as_ptr[SpObjectTokenEnum]()
+  self_p.lp_vtbl = &g_enum_vtbl
+  (&self_p.refs.count).store(1)
+  self_p.cursor = 0
+  self_p.is_recognizer = reco
+  state.object_created()
+  self_p
+end
+
+@[nogc]
+def create_token_category() -> Ptr[SpObjectTokenCategory]?
+  raw = crt.c_calloc(1, sizeof[SpObjectTokenCategory]())
+  if raw == nil
+    return nil
+  end
+  self_p = raw.as_ptr[SpObjectTokenCategory]()
+  self_p.lp_vtbl = &g_category_vtbl
+  (&self_p.refs.count).store(1)
+  n = tonic_voice_cat_id.len
+  if n > 255
+    n = 255
+  end
+  self_p.cat_len = n
+  _ = crt.c_memcpy((&self_p.cat_buf[0]).as_ptr[Void](), tonic_voice_cat_id.cstr.as_ptr[Void](), n)
+  state.object_created()
+  self_p
+end
+
+# ISpObjectToken vtable methods
+@[nogc]
+@[callconv("winapi")]
+def tok_qi(raw: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil or riid == nil
+    return abi.hr_e_pointer
+  end
+  ppv.* = nil
+  if abi.guid_eql(riid, &abi.iid_iunknown) or abi.guid_eql(riid, &abi.iid_isp_data_key) or abi.guid_eql(riid, &abi.iid_isp_object_token)
+    ppv.* = raw
+    _ = tok_add_ref(raw)
+    return abi.hr_s_ok
+  end
+  abi.hr_e_nointerface
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_add_ref(raw: Ptr[Void]?) -> U32
+  if raw == nil
+    return 0
+  end
+  self_p = raw.as_ptr[SpObjectToken]()
+  (&self_p.refs).add_ref()
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_release(raw: Ptr[Void]?) -> U32
+  if raw == nil
+    return 0
+  end
+  self_p = raw.as_ptr[SpObjectToken]()
+  r = (&self_p.refs).release()
+  if r == 0
+    state.object_destroyed()
+    crt.c_free(raw)
+  end
+  r
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_dk_not_impl4(raw: Ptr[Void]?, k: Ptr[U16]?, cb: U32, d: Ptr[U8]?) -> I32
+  _ = raw
+  _ = k
+  _ = cb
+  _ = d
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_dk_not_impl3g(raw: Ptr[Void]?, k: Ptr[U16]?, cb: Ptr[U32]?, d: Ptr[U8]?) -> I32
+  _ = raw
+  _ = k
+  _ = cb
+  _ = d
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_dk_set_str(raw: Ptr[Void]?, k: Ptr[U16]?, v: Ptr[U16]?) -> I32
+  _ = raw
+  _ = k
+  _ = v
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_dk_get_str(raw: Ptr[Void]?, psz_val_name: Ptr[U16]?, ppsz_val: Ptr[Ptr[U16]?]?) -> I32
+  _ = raw
+  if ppsz_val == nil
+    return abi.hr_e_pointer
+  end
+  ppsz_val.* = nil
+  name_buf = StaticArray[U8, 128].zero()
+  n = winmm.utf16z_to_utf8_buf(psz_val_name, &name_buf[0], 128)
+  kw_name = "Name"
+  kw_vendor = "Vendor"
+  kw_lang = "Language"
+  kw_gender = "Gender"
+  out_str = tonic_voice_name
+  if n == 0 or eq_ascii_icase(&name_buf[0], n, kw_name.cstr, kw_name.len)
+    out_str = tonic_voice_name
+  elsif eq_ascii_icase(&name_buf[0], n, kw_vendor.cstr, kw_vendor.len)
+    out_str = "Tonic"
+  elsif eq_ascii_icase(&name_buf[0], n, kw_lang.cstr, kw_lang.len)
+    out_str = "409"
+  elsif eq_ascii_icase(&name_buf[0], n, kw_gender.cstr, kw_gender.len)
+    out_str = "Neutral"
+  else
+    return abi.hr_sperr_not_found
+  end
+  res = winmm.co_task_mem_alloc_utf16z(out_str.cstr, out_str.len)
+  ppsz_val.* = res
+  if res != nil
+    return abi.hr_s_ok
+  end
+  abi.hr_e_outofmemory
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_dk_set_dw(raw: Ptr[Void]?, k: Ptr[U16]?, v: U32) -> I32
+  _ = raw
+  _ = k
+  _ = v
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_dk_get_dw(raw: Ptr[Void]?, k: Ptr[U16]?, p: Ptr[U32]?) -> I32
+  _ = raw
+  _ = k
+  if p != nil
+    p.* = 0
+  end
+  abi.hr_sperr_not_found
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_dk_open_key(raw: Ptr[Void]?, sub: Ptr[U16]?, pp_sub: Ptr[Ptr[Void]?]?) -> I32
+  _ = sub
+  if pp_sub == nil
+    return abi.hr_e_pointer
+  end
+  pp_sub.* = raw
+  if raw != nil
+    unk = raw.as_ptr[IUnknown]()
+    _ = unk.lp_vtbl.add_ref(raw)
+  end
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_dk_del_key(raw: Ptr[Void]?, k: Ptr[U16]?) -> I32
+  _ = raw
+  _ = k
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_dk_enum(raw: Ptr[Void]?, idx: U32, pp_name: Ptr[Ptr[U16]?]?) -> I32
+  _ = raw
+  _ = idx
+  if pp_name != nil
+    pp_name.* = nil
+  end
+  abi.hr_sperr_no_more_items
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_set_id(raw: Ptr[Void]?, cat_id: Ptr[U16]?, psz_token_id: Ptr[U16]?, create_flag: I32) -> I32
+  _ = cat_id
+  _ = create_flag
+  if raw == nil or psz_token_id == nil
+    return abi.hr_e_invalidarg
+  end
+  self_p = raw.as_ptr[SpObjectToken]()
+  self_p.id_len = winmm.utf16z_to_utf8_buf(psz_token_id, &self_p.id_buf[0], 256)
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_get_id(raw: Ptr[Void]?, ppsz_id: Ptr[Ptr[U16]?]?) -> I32
+  if raw == nil or ppsz_id == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpObjectToken]()
+  res = winmm.co_task_mem_alloc_utf16z(&self_p.id_buf[0], self_p.id_len)
+  ppsz_id.* = res
+  if res != nil
+    return abi.hr_s_ok
+  end
+  abi.hr_e_outofmemory
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_get_cat(raw: Ptr[Void]?, pp: Ptr[Ptr[Void]?]?) -> I32
+  _ = raw
+  if pp == nil
+    return abi.hr_e_pointer
+  end
+  cat = create_token_category()
+  if cat != nil
+    pp.* = cat.as_ptr[Void]()
+    return abi.hr_s_ok
+  end
+  pp.* = nil
+  abi.hr_e_outofmemory
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_create_inst(raw: Ptr[Void]?, outer: Ptr[Void]?, cls_ctx: U32, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  _ = raw
+  _ = outer
+  _ = cls_ctx
+  _ = riid
+  if ppv != nil
+    ppv.* = nil
+  end
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_get_storage(raw: Ptr[Void]?, clsid: Ptr[Guid]?, kn: Ptr[U16]?, fn_w: Ptr[U16]?, folder: U32, pp: Ptr[Ptr[U16]?]?) -> I32
+  _ = raw
+  _ = clsid
+  _ = kn
+  _ = fn_w
+  _ = folder
+  if pp != nil
+    pp.* = nil
+  end
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_rm_storage(raw: Ptr[Void]?, clsid: Ptr[Guid]?, kn: Ptr[U16]?, del_f: I32) -> I32
+  _ = raw
+  _ = clsid
+  _ = kn
+  _ = del_f
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_remove(raw: Ptr[Void]?, clsid: Ptr[Guid]?) -> I32
+  _ = raw
+  _ = clsid
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_is_ui_sup(raw: Ptr[Void]?, ui: Ptr[U16]?, ex: Ptr[Void]?, cb: U32, unk: Ptr[Void]?, pf: Ptr[I32]?) -> I32
+  _ = raw
+  _ = ui
+  _ = ex
+  _ = cb
+  _ = unk
+  if pf != nil
+    pf.* = abi.dll_false
+  end
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_disp_ui(raw: Ptr[Void]?, hwnd: Ptr[Void]?, title: Ptr[U16]?, ui: Ptr[U16]?, ex: Ptr[Void]?, cb: U32, unk: Ptr[Void]?) -> I32
+  _ = raw
+  _ = hwnd
+  _ = title
+  _ = ui
+  _ = ex
+  _ = cb
+  _ = unk
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def tok_matches_attr(raw: Ptr[Void]?, attrs: Ptr[U16]?, pf: Ptr[I32]?) -> I32
+  _ = raw
+  _ = attrs
+  if pf == nil
+    return abi.hr_e_pointer
+  end
+  pf.* = abi.dll_true
+  abi.hr_s_ok
+end
+
+# IEnumSpObjectTokens vtable methods
+@[nogc]
+@[callconv("winapi")]
+def enum_qi(raw: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil or riid == nil
+    return abi.hr_e_pointer
+  end
+  ppv.* = nil
+  if abi.guid_eql(riid, &abi.iid_iunknown) or abi.guid_eql(riid, &abi.iid_ienum_sp_object_tokens)
+    ppv.* = raw
+    _ = enum_add_ref(raw)
+    return abi.hr_s_ok
+  end
+  abi.hr_e_nointerface
+end
+
+@[nogc]
+@[callconv("winapi")]
+def enum_add_ref(raw: Ptr[Void]?) -> U32
+  if raw == nil
+    return 0
+  end
+  self_p = raw.as_ptr[SpObjectTokenEnum]()
+  (&self_p.refs).add_ref()
+end
+
+@[nogc]
+@[callconv("winapi")]
+def enum_release(raw: Ptr[Void]?) -> U32
+  if raw == nil
+    return 0
+  end
+  self_p = raw.as_ptr[SpObjectTokenEnum]()
+  r = (&self_p.refs).release()
+  if r == 0
+    state.object_destroyed()
+    crt.c_free(raw)
+  end
+  r
+end
+
+@[nogc]
+@[callconv("winapi")]
+def enum_next_impl(raw: Ptr[Void]?, celt: U32, rgelt: Ptr[Ptr[Void]?]?, pcelt_fetched: Ptr[U32]?) -> I32
+  if pcelt_fetched != nil
+    pcelt_fetched.* = 0
+  end
+  if celt == 0
+    return abi.hr_s_ok
+  end
+  if raw == nil or rgelt == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpObjectTokenEnum]()
+  if self_p.cursor == 0
+    tok = create_default_token(self_p.is_recognizer)
+    if tok == nil
+      return abi.hr_e_outofmemory
+    end
+    rgelt[0] = tok.as_ptr[Void]()
+    self_p.cursor = 1
+    if pcelt_fetched != nil
+      pcelt_fetched.* = 1
+    end
+    if celt == 1
+      return abi.hr_s_ok
+    end
+    return abi.hr_s_false
+  end
+  abi.hr_s_false
+end
+
+@[nogc]
+@[callconv("winapi")]
+def enum_skip(raw: Ptr[Void]?, celt: U32) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpObjectTokenEnum]()
+  if celt > 0
+    self_p.cursor = 1
+  end
+  if self_p.cursor <= 1
+    return abi.hr_s_ok
+  end
+  abi.hr_s_false
+end
+
+@[nogc]
+@[callconv("winapi")]
+def enum_reset(raw: Ptr[Void]?) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpObjectTokenEnum]()
+  self_p.cursor = 0
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def enum_clone(raw: Ptr[Void]?, pp_enum: Ptr[Ptr[Void]?]?) -> I32
+  if raw == nil or pp_enum == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpObjectTokenEnum]()
+  copy = create_token_enum(self_p.is_recognizer)
+  if copy == nil
+    pp_enum.* = nil
+    return abi.hr_e_outofmemory
+  end
+  copy.cursor = self_p.cursor
+  pp_enum.* = copy.as_ptr[Void]()
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def enum_item(raw: Ptr[Void]?, index: U32, pp_token: Ptr[Ptr[Void]?]?) -> I32
+  if raw == nil or pp_token == nil
+    return abi.hr_e_pointer
+  end
+  pp_token.* = nil
+  if index != 0
+    return abi.hr_sperr_no_more_items
+  end
+  self_p = raw.as_ptr[SpObjectTokenEnum]()
+  tok = create_default_token(self_p.is_recognizer)
+  if tok != nil
+    pp_token.* = tok.as_ptr[Void]()
+    return abi.hr_s_ok
+  end
+  abi.hr_e_outofmemory
+end
+
+@[nogc]
+@[callconv("winapi")]
+def enum_get_count(raw: Ptr[Void]?, p_count: Ptr[U32]?) -> I32
+  _ = raw
+  if p_count == nil
+    return abi.hr_e_pointer
+  end
+  p_count.* = 1
+  abi.hr_s_ok
+end
+
+# ISpObjectTokenCategory vtable methods
+@[nogc]
+@[callconv("winapi")]
+def cat_qi(raw: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil or riid == nil
+    return abi.hr_e_pointer
+  end
+  ppv.* = nil
+  if abi.guid_eql(riid, &abi.iid_iunknown) or abi.guid_eql(riid, &abi.iid_isp_data_key) or abi.guid_eql(riid, &abi.iid_isp_object_token_category)
+    ppv.* = raw
+    _ = cat_add_ref(raw)
+    return abi.hr_s_ok
+  end
+  abi.hr_e_nointerface
+end
+
+@[nogc]
+@[callconv("winapi")]
+def cat_add_ref(raw: Ptr[Void]?) -> U32
+  if raw == nil
+    return 0
+  end
+  self_p = raw.as_ptr[SpObjectTokenCategory]()
+  (&self_p.refs).add_ref()
+end
+
+@[nogc]
+@[callconv("winapi")]
+def cat_release(raw: Ptr[Void]?) -> U32
+  if raw == nil
+    return 0
+  end
+  self_p = raw.as_ptr[SpObjectTokenCategory]()
+  r = (&self_p.refs).release()
+  if r == 0
+    state.object_destroyed()
+    crt.c_free(raw)
+  end
+  r
+end
+
+@[nogc]
+@[callconv("winapi")]
+def cat_set_id(raw: Ptr[Void]?, psz_cat_id: Ptr[U16]?, create_flag: I32) -> I32
+  _ = create_flag
+  if raw == nil or psz_cat_id == nil
+    return abi.hr_e_invalidarg
+  end
+  self_p = raw.as_ptr[SpObjectTokenCategory]()
+  self_p.cat_len = winmm.utf16z_to_utf8_buf(psz_cat_id, &self_p.cat_buf[0], 256)
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def cat_get_id(raw: Ptr[Void]?, ppsz_id: Ptr[Ptr[U16]?]?) -> I32
+  if raw == nil or ppsz_id == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpObjectTokenCategory]()
+  res = winmm.co_task_mem_alloc_utf16z(&self_p.cat_buf[0], self_p.cat_len)
+  ppsz_id.* = res
+  if res != nil
+    return abi.hr_s_ok
+  end
+  abi.hr_e_outofmemory
+end
+
+@[nogc]
+@[callconv("winapi")]
+def cat_get_data_key(raw: Ptr[Void]?, spdkl: I32, pp_dk: Ptr[Ptr[Void]?]?) -> I32
+  _ = spdkl
+  if pp_dk == nil
+    return abi.hr_e_pointer
+  end
+  pp_dk.* = raw
+  _ = cat_add_ref(raw)
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def cat_enum_tokens(raw: Ptr[Void]?, req_a: Ptr[U16]?, opt_a: Ptr[U16]?, pp_enum: Ptr[Ptr[Void]?]?) -> I32
+  _ = req_a
+  _ = opt_a
+  if raw == nil or pp_enum == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpObjectTokenCategory]()
+  en = create_token_enum(self_p.is_reco_category())
+  if en != nil
+    pp_enum.* = en.as_ptr[Void]()
+    return abi.hr_s_ok
+  end
+  pp_enum.* = nil
+  abi.hr_e_outofmemory
+end
+
+@[nogc]
+@[callconv("winapi")]
+def cat_set_def_token(raw: Ptr[Void]?, tok_id: Ptr[U16]?) -> I32
+  _ = raw
+  _ = tok_id
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def cat_get_def_token(raw: Ptr[Void]?, ppsz_id: Ptr[Ptr[U16]?]?) -> I32
+  if raw == nil or ppsz_id == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpObjectTokenCategory]()
+  src = tonic_voice_token_id
+  if self_p.is_reco_category()
+    src = tonic_reco_token_id
+  end
+  res = winmm.co_task_mem_alloc_utf16z(src.cstr, src.len)
+  ppsz_id.* = res
+  if res != nil
+    return abi.hr_s_ok
+  end
+  abi.hr_e_outofmemory
+end
+
+const g_token_vtbl: ISpObjectTokenVtbl = ISpObjectTokenVtbl.new(
+  &tok_qi, &tok_add_ref, &tok_release,
+  &tok_dk_not_impl4, &tok_dk_not_impl3g, &tok_dk_set_str, &tok_dk_get_str,
+  &tok_dk_set_dw, &tok_dk_get_dw, &tok_dk_open_key, &tok_dk_open_key,
+  &tok_dk_del_key, &tok_dk_del_key, &tok_dk_enum, &tok_dk_enum,
+  &tok_set_id, &tok_get_id, &tok_get_cat, &tok_create_inst,
+  &tok_get_storage, &tok_rm_storage, &tok_remove, &tok_is_ui_sup,
+  &tok_disp_ui, &tok_matches_attr
+)
+
+const g_enum_vtbl: IEnumSpObjectTokensVtbl = IEnumSpObjectTokensVtbl.new(
+  &enum_qi, &enum_add_ref, &enum_release,
+  &enum_next_impl, &enum_skip, &enum_reset, &enum_clone, &enum_item, &enum_get_count
+)
+
+const g_category_vtbl: ISpObjectTokenCategoryVtbl = ISpObjectTokenCategoryVtbl.new(
+  &cat_qi, &cat_add_ref, &cat_release,
+  &tok_dk_not_impl4, &tok_dk_not_impl3g, &tok_dk_set_str, &tok_dk_get_str,
+  &tok_dk_set_dw, &tok_dk_get_dw, &tok_dk_open_key, &tok_dk_open_key,
+  &tok_dk_del_key, &tok_dk_del_key, &tok_dk_enum, &tok_dk_enum,
+  &cat_set_id, &cat_get_id, &cat_get_data_key, &cat_enum_tokens,
+  &cat_set_def_token, &cat_get_def_token
+)

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "tonic/games/types" as types
+
+const appid: String = "2784470"
+const name: String = "9 Kings"
+const exe: String = "9Kings.exe"
+const engine: EngineKind = EngineKind.unity
+const status: GameStatus = GameStatus.playable
+
+const profile: GameProfile = GameProfile.new(
+  "2784470",
+  "9 Kings",
+  "9Kings.exe",
+  EngineKind.unity,
+  GameStatus.playable,
+  PolicyOverrides.new(false, false, false, false)
+)

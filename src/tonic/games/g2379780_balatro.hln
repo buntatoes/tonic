@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "tonic/games/types" as types
+
+const appid: String = "2379780"
+const name: String = "Balatro"
+const exe: String = "Balatro.exe"
+const engine: EngineKind = EngineKind.sdl_love
+const status: GameStatus = GameStatus.platinum
+
+const profile: GameProfile = GameProfile.new(
+  "2379780",
+  "Balatro",
+  "Balatro.exe",
+  EngineKind.sdl_love,
+  GameStatus.platinum,
+  PolicyOverrides.new(false, false, false, false)
+)

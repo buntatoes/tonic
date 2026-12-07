@@ -1,0 +1,340 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# SAPI 5 ISpNotifySource and ISpEventSource queue shared by SpVoice and SpRecoContext.
+
+import "std/sync" as sync
+import "tonic/com/abi" as abi
+import "tonic/sapi/winmm" as winmm
+
+@[repr(U32)]
+enum NotifyMode
+  none = 0
+  win32_event = 1
+  window_message = 2
+  callback_fn = 3
+  callback_interface = 4
+  notify_sink = 5
+end
+
+@[repr(C)]
+struct NotifyState
+  mode: NotifyMode
+  sink: Ptr[ISpNotifySink]?
+  callback_iface: Ptr[ISpNotifyCallback]?
+  callback_fn: Ptr[Void]?
+  hwnd: Ptr[Void]?
+  msg: U32
+  wparam: Usize
+  lparam: Isize
+  win32_event: WinEvent
+  trigger_count: U32
+  lock: SpinLock
+
+  @[nogc]
+  mut def clear_locked() -> Ptr[ISpNotifySink]?
+    old = self.sink
+    self.sink = nil
+    self.callback_iface = nil
+    self.callback_fn = nil
+    self.hwnd = nil
+    self.msg = 0
+    self.wparam = 0
+    self.lparam = 0
+    (&self.win32_event).deinit()
+    self.mode = NotifyMode.none
+    old
+  end
+
+  @[nogc]
+  mut def deinit() -> Void
+    lk = &self.lock
+    lk.lock()
+    old = self.clear_locked()
+    lk.unlock()
+    if old != nil
+      _ = old.lp_vtbl.release(old.as_ptr[Void]())
+    end
+  end
+
+  @[nogc]
+  mut def set_notify_sink(p_sink: Ptr[Void]?) -> I32
+    new_sink: Ptr[ISpNotifySink]? = nil
+    if p_sink != nil
+      unk = p_sink.as_ptr[IUnknown]()
+      queried: Ptr[Void]? = nil
+      if unk.lp_vtbl.query_interface(p_sink, &abi.iid_isp_notify_sink, &queried) == abi.hr_s_ok and queried != nil
+        new_sink = queried.as_ptr[ISpNotifySink]()
+      else
+        ns = p_sink.as_ptr[ISpNotifySink]()
+        _ = ns.lp_vtbl.add_ref(p_sink)
+        new_sink = ns
+      end
+    end
+    lk = &self.lock
+    lk.lock()
+    old = self.clear_locked()
+    self.sink = new_sink
+    if new_sink != nil
+      self.mode = NotifyMode.notify_sink
+    else
+      self.mode = NotifyMode.none
+    end
+    lk.unlock()
+    if old != nil
+      _ = old.lp_vtbl.release(old.as_ptr[Void]())
+    end
+    abi.hr_s_ok
+  end
+
+  @[nogc]
+  mut def set_notify_window_message(h_wnd: Ptr[Void]?, msg_id: U32, wp: Usize, lp: Isize) -> I32
+    if h_wnd == nil
+      return abi.hr_e_invalidarg
+    end
+    lk = &self.lock
+    lk.lock()
+    old = self.clear_locked()
+    self.hwnd = h_wnd
+    self.msg = msg_id
+    self.wparam = wp
+    self.lparam = lp
+    self.mode = NotifyMode.window_message
+    lk.unlock()
+    if old != nil
+      _ = old.lp_vtbl.release(old.as_ptr[Void]())
+    end
+    abi.hr_s_ok
+  end
+
+  @[nogc]
+  mut def set_notify_callback_function(pfn: Ptr[Void]?, wp: Usize, lp: Isize) -> I32
+    if pfn == nil
+      return abi.hr_e_invalidarg
+    end
+    lk = &self.lock
+    lk.lock()
+    old = self.clear_locked()
+    self.callback_fn = pfn
+    self.wparam = wp
+    self.lparam = lp
+    self.mode = NotifyMode.callback_fn
+    lk.unlock()
+    if old != nil
+      _ = old.lp_vtbl.release(old.as_ptr[Void]())
+    end
+    abi.hr_s_ok
+  end
+
+  @[nogc]
+  mut def set_notify_callback_interface(p_cb: Ptr[Void]?, wp: Usize, lp: Isize) -> I32
+    if p_cb == nil
+      return abi.hr_e_invalidarg
+    end
+    lk = &self.lock
+    lk.lock()
+    old = self.clear_locked()
+    self.callback_iface = p_cb.as_ptr[ISpNotifyCallback]()
+    self.wparam = wp
+    self.lparam = lp
+    self.mode = NotifyMode.callback_interface
+    lk.unlock()
+    if old != nil
+      _ = old.lp_vtbl.release(old.as_ptr[Void]())
+    end
+    abi.hr_s_ok
+  end
+
+  @[nogc]
+  mut def set_notify_win32_event() -> I32
+    lk = &self.lock
+    lk.lock()
+    ev_p = &self.win32_event
+    if self.mode == NotifyMode.win32_event and ev_p.initialized != 0
+      lk.unlock()
+      return abi.hr_s_ok
+    end
+    old = self.clear_locked()
+    ok = ev_p.init_event(false, false)
+    if ok
+      self.mode = NotifyMode.win32_event
+    end
+    lk.unlock()
+    if old != nil
+      _ = old.lp_vtbl.release(old.as_ptr[Void]())
+    end
+    if ok
+      return abi.hr_s_ok
+    end
+    abi.hr_e_fail
+  end
+
+  @[nogc]
+  mut def wait_for_notify_event(ms: U32) -> I32
+    ev_p = &self.win32_event
+    if self.mode != NotifyMode.win32_event or ev_p.initialized == 0
+      return abi.hr_s_ok
+    end
+    if ev_p.wait(ms)
+      return abi.hr_s_ok
+    end
+    abi.hr_s_false
+  end
+
+  @[nogc]
+  mut def get_notify_event_handle() -> Ptr[Void]?
+    ev_p = &self.win32_event
+    if self.mode != NotifyMode.win32_event or ev_p.initialized == 0
+      return nil
+    end
+    ev_p.handle()
+  end
+
+  @[nogc]
+  mut def trigger() -> Void
+    lk = &self.lock
+    lk.lock()
+    self.trigger_count += 1
+    m = self.mode
+    s = self.sink
+    if s != nil
+      _ = s.lp_vtbl.add_ref(s.as_ptr[Void]())
+    end
+    cb_iface = self.callback_iface
+    cb_fn = self.callback_fn
+    h = self.hwnd
+    msg_id = self.msg
+    wp = self.wparam
+    lp = self.lparam
+    if m == NotifyMode.win32_event
+      (&self.win32_event).set()
+    end
+    lk.unlock()
+
+    if m == NotifyMode.window_message and h != nil
+      _ = winmm.post_window_message(h, msg_id, wp, lp)
+    elsif m == NotifyMode.callback_fn and cb_fn != nil
+      f = cb_fn.as_fn[@[nogc] @[callconv("winapi")] Fn(Usize, Isize) -> Void]()
+      f(wp, lp)
+    elsif m == NotifyMode.callback_interface and cb_iface != nil
+      _ = cb_iface.lp_vtbl.notify_callback(cb_iface.as_ptr[Void](), wp, lp)
+    elsif m == NotifyMode.notify_sink and s != nil
+      _ = s.lp_vtbl.notify(s.as_ptr[Void]())
+    end
+    if s != nil
+      _ = s.lp_vtbl.release(s.as_ptr[Void]())
+    end
+  end
+end
+
+const max_events: Usize = 64
+const all_events_mask: U64 = 0xFFFFFFFFFFFFFFFF
+
+@[repr(C)]
+struct EventQueue
+  events: StaticArray[SpEvent, 64]
+  head: Usize
+  count: Usize
+  interest_mask: U64
+  queued_interest_mask: U64
+  lock: SpinLock
+
+  @[nogc]
+  mut def init_defaults() -> Void
+    self.head = 0
+    self.count = 0
+    self.interest_mask = all_events_mask
+    self.queued_interest_mask = all_events_mask
+  end
+
+  @[nogc]
+  mut def set_interest(ev_interest: U64, q_interest: U64) -> Void
+    lk = &self.lock
+    lk.lock()
+    self.interest_mask = ev_interest
+    self.queued_interest_mask = q_interest
+    lk.unlock()
+  end
+
+  @[nogc]
+  mut def push(ev: SpEvent, notify: Ptr[NotifyState]) -> Void
+    shift = (ev.e_event_id & 63).to_u64
+    bit: U64 = 1.to_u64 << shift
+    should_trigger = false
+    lk = &self.lock
+    lk.lock()
+    if (self.queued_interest_mask & bit) != 0
+      if self.count == max_events
+        self.head = (self.head + 1) % max_events
+        self.count -= 1
+      end
+      idx = (self.head + self.count) % max_events
+      self.events[idx] = ev
+      self.count += 1
+    end
+    should_trigger = (self.interest_mask & bit) != 0
+    lk.unlock()
+    if should_trigger
+      notify.trigger()
+    end
+  end
+
+  @[nogc]
+  mut def get_events(max_out: U32, out_arr: Ptr[SpEvent]?, pul_fetched: Ptr[U32]?) -> I32
+    if pul_fetched != nil
+      pul_fetched.* = 0
+    end
+    if max_out > 0 and out_arr == nil
+      return abi.hr_e_pointer
+    end
+
+    lk = &self.lock
+    lk.lock()
+    take = max_out
+    cur_cnt = self.count.to_u32
+    if cur_cnt < take
+      take = cur_cnt
+    end
+    i: U32 = 0
+    if out_arr != nil
+      while i < take
+        out_arr[i.to_usize] = self.events[self.head]
+        self.head = (self.head + 1) % max_events
+        self.count -= 1
+        i += 1
+      end
+    end
+    more = self.count > 0
+    lk.unlock()
+
+    if pul_fetched != nil
+      pul_fetched.* = take
+    end
+    if take == 0
+      return abi.hr_s_false
+    end
+    if more
+      return abi.hr_s_ok
+    end
+    abi.hr_s_false
+  end
+
+  @[nogc]
+  mut def get_info(p_info: Ptr[SpEventSourceInfo]?) -> I32
+    if p_info == nil
+      return abi.hr_e_pointer
+    end
+    lk = &self.lock
+    lk.lock()
+    p_info.ull_event_interest = self.interest_mask
+    p_info.ull_queued_interest = self.queued_interest_mask
+    p_info.ul_count = self.count.to_u32
+    lk.unlock()
+    abi.hr_s_ok
+  end
+end
+
+@[nogc]
+def event_bit(id: SpEventEnum) -> U64
+  1.to_u64 << (id.to_u16 & 63).to_u64
+end

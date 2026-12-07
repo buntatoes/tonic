@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "tonic/games/types" as types
+import "tonic/games/g2784470_9kings" as g2784470
+import "tonic/games/g2379780_balatro" as g2379780
+import "tonic/games/g548430_drg" as g548430
+import "tonic/games/g739630_phasmophobia" as g739630
+import "tonic/games/g374320_ds3" as g374320
+
+@[nogc]
+def eq_ignore_case(a_ptr: Ptr[U8], a_len: Usize, b_ptr: Ptr[U8], b_len: Usize) -> Bool
+  if a_len != b_len
+    return false
+  end
+  i: Usize = 0
+  while i < a_len
+    ca = a_ptr[i]
+    cb = b_ptr[i]
+    if ca >= 65 and ca <= 90
+      ca = (ca + 32).to_u8
+    end
+    if cb >= 65 and cb <= 90
+      cb = (cb + 32).to_u8
+    end
+    if ca != cb
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def resolve(appid_ptr: Ptr[U8]?, appid_len: Usize, exe_ptr: Ptr[U8]?, exe_len: Usize) -> GameProfile
+  if appid_ptr != nil and appid_len > 0
+    if eq_ignore_case(g2784470.profile.appid.cstr, g2784470.profile.appid.len, appid_ptr, appid_len)
+      return g2784470.profile
+    end
+    if eq_ignore_case(g2379780.profile.appid.cstr, g2379780.profile.appid.len, appid_ptr, appid_len)
+      return g2379780.profile
+    end
+    if eq_ignore_case(g548430.profile.appid.cstr, g548430.profile.appid.len, appid_ptr, appid_len)
+      return g548430.profile
+    end
+    if eq_ignore_case(g739630.profile.appid.cstr, g739630.profile.appid.len, appid_ptr, appid_len)
+      return g739630.profile
+    end
+    if eq_ignore_case(g374320.profile.appid.cstr, g374320.profile.appid.len, appid_ptr, appid_len)
+      return g374320.profile
+    end
+  end
+  if exe_ptr != nil and exe_len > 0
+    if eq_ignore_case(g2784470.profile.exe.cstr, g2784470.profile.exe.len, exe_ptr, exe_len)
+      return g2784470.profile
+    end
+    if eq_ignore_case(g2379780.profile.exe.cstr, g2379780.profile.exe.len, exe_ptr, exe_len)
+      return g2379780.profile
+    end
+    if eq_ignore_case(g548430.profile.exe.cstr, g548430.profile.exe.len, exe_ptr, exe_len)
+      return g548430.profile
+    end
+    if eq_ignore_case(g739630.profile.exe.cstr, g739630.profile.exe.len, exe_ptr, exe_len)
+      return g739630.profile
+    end
+    if eq_ignore_case(g374320.profile.exe.cstr, g374320.profile.exe.len, exe_ptr, exe_len)
+      return g374320.profile
+    end
+  end
+  types.empty_game_profile
+end

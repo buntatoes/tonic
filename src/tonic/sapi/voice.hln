@@ -1,0 +1,863 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# SAPI 5 COM IClassFactory (all 5 CLSIDs) and ISpVoice backed by Klatt TTS,
+# SSML prosody, WinMM waveOut playback, HostBridge, and ISpNotifySource.
+
+import "std/sync" as sync
+import "tonic/c_rt" as crt
+import "tonic/com/abi" as abi
+import "tonic/tts/synth" as synth
+import "tonic/tts/ssml" as ssml
+import "tonic/host/bridge" as bridge
+import "tonic/sapi/state" as state
+import "tonic/sapi/winmm" as winmm
+import "tonic/sapi/notify" as notify
+import "tonic/sapi/token" as token
+import "tonic/sapi/recognizer" as reco
+
+@[repr(C)]
+struct AsyncSpeakJob
+  voice: Ptr[SpVoice]?
+  text_buf: Ptr[U8]?
+  text_len: Usize
+  stream_num: U32
+  cfg: SynthConfig
+  generation: U32
+end
+
+@[repr(C)]
+struct SpVoice
+  lp_vtbl: Ptr[ISpVoiceVtbl]
+  refs: ComRefCount
+  rate: I32
+  volume: U16
+  paused: AtomicU32
+  cancel_flag: AtomicU32
+  purge_gen: AtomicU32
+  active_async: AtomicU32
+  current_stream: U32
+  last_stream_queued: U32
+  sync_timeout_ms: U32
+  priority: SpvPriority
+  alert_boundary: SpEventEnum
+  notify: NotifyState
+  events: EventQueue
+  player: WaveOutPlayer
+  done_ev: WinEvent
+
+  @[cfg(os = "linux")]
+  @[nogc]
+  mut def try_host_speak(text_ptr: Ptr[U8], text_len: Usize) -> Bool
+    if text_len > 0 and text_len < 2048
+      zbuf = StaticArray[U8, 2048].zero()
+      _ = crt.c_memcpy((&zbuf[0]).as_ptr[Void](), text_ptr.as_ptr[Void](), text_len)
+      zbuf[text_len] = 0
+      hb = bridge.init_bridge()
+      ok = (&hb).try_speak(&zbuf[0])
+      (&hb).deinit()
+      return ok
+    end
+    false
+  end
+
+  @[cfg(not(os = "linux"))]
+  @[nogc]
+  mut def try_host_speak(text_ptr: Ptr[U8], text_len: Usize) -> Bool
+    _ = text_ptr
+    _ = text_len
+    false
+  end
+
+  @[nogc]
+  mut def execute_speak_sync(text_ptr: Ptr[U8], text_len: Usize, stream_num: U32, cfg: SynthConfig, gen: U32) -> Void
+    if (&self.purge_gen).load() != gen or (&self.cancel_flag).load() != 0
+      return
+    end
+
+    ev_q = &self.events
+    nt_p = &self.notify
+
+    start_ev = SpEvent.zero()
+    start_ev.e_event_id = SpEventEnum.spei_start_input_stream.to_u16
+    start_ev.ul_stream_num = stream_num
+    ev_q.push(start_ev, nt_p)
+
+    played_by_host = self.try_host_speak(text_ptr, text_len)
+    if !played_by_host
+      pcm = synth.pcm_buffer_init()
+      if ssml.synthesize_ssml_or_text_pcm16(text_ptr, text_len, cfg, &pcm) and pcm.len > 0
+        _ = (&self.player).play_pcm16(pcm.ptr, pcm.len, &self.cancel_flag, &self.paused)
+      end
+      (&pcm).release()
+    end
+
+    end_ev = SpEvent.zero()
+    end_ev.e_event_id = SpEventEnum.spei_end_input_stream.to_u16
+    end_ev.ul_stream_num = stream_num
+    ev_q.push(end_ev, nt_p)
+  end
+end
+
+@[nogc]
+def create_sp_voice() -> Ptr[SpVoice]?
+  raw = crt.c_calloc(1, sizeof[SpVoice]())
+  if raw == nil
+    return nil
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  self_p.lp_vtbl = &g_sp_voice_vtbl
+  (&self_p.refs.count).store(1)
+  self_p.rate = 0
+  self_p.volume = 100
+  self_p.sync_timeout_ms = 10000
+  self_p.priority = SpvPriority.spvpri_normal
+  self_p.alert_boundary = SpEventEnum.spei_word_boundary
+  (&self_p.events).init_defaults()
+  _ = (&self_p.done_ev).init_event(true, true)
+  state.object_created()
+  self_p
+end
+
+@[nogc]
+def destroy_sp_voice(self_p: Ptr[SpVoice]?) -> Void
+  if self_p == nil
+    return
+  end
+  (&self_p.cancel_flag).store(1)
+  (&self_p.player).close()
+  (&self_p.done_ev).deinit()
+  (&self_p.notify).deinit()
+  state.object_destroyed()
+  crt.c_free(self_p.as_ptr[Void]())
+end
+
+@[nogc]
+@[callconv("winapi")]
+def async_speak_worker(param: Ptr[Void]?) -> U32
+  if param == nil
+    return 0
+  end
+  job = param.as_ptr[AsyncSpeakJob]()
+  v = job.voice
+  tb = job.text_buf
+  if v != nil and tb != nil
+    v.execute_speak_sync(tb, job.text_len, job.stream_num, job.cfg, job.generation)
+  end
+  if tb != nil
+    crt.c_free(tb.as_ptr[Void]())
+  end
+  crt.c_free(param)
+  if v != nil
+    rem_async = (&v.active_async).fetch_sub(1) - 1
+    if rem_async == 0
+      (&v.done_ev).set()
+    end
+    _ = v.lp_vtbl.release(v.as_ptr[Void]())
+  end
+  0
+end
+
+# ISpVoice vtable methods
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_qi(raw: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil or riid == nil
+    return abi.hr_e_pointer
+  end
+  ppv.* = nil
+  if abi.guid_eql(riid, &abi.iid_iunknown) or abi.guid_eql(riid, &abi.iid_isp_notify_source) or abi.guid_eql(riid, &abi.iid_isp_event_source) or abi.guid_eql(riid, &abi.iid_isp_voice)
+    ppv.* = raw
+    _ = sp_voice_add_ref(raw)
+    return abi.hr_s_ok
+  end
+  abi.hr_e_nointerface
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_add_ref(raw: Ptr[Void]?) -> U32
+  if raw == nil
+    return 0
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  (&self_p.refs).add_ref()
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_release(raw: Ptr[Void]?) -> U32
+  if raw == nil
+    return 0
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  rem = (&self_p.refs).release()
+  if rem == 0
+    destroy_sp_voice(self_p)
+  end
+  rem
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_set_notify_sink(raw: Ptr[Void]?, p_sink: Ptr[Void]?) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  (&self_p.notify).set_notify_sink(p_sink)
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_set_notify_win_msg(raw: Ptr[Void]?, h: Ptr[Void]?, m: U32, wp: Usize, lp: Isize) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  (&self_p.notify).set_notify_window_message(h, m, wp, lp)
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_set_notify_cb_fn(raw: Ptr[Void]?, f: Ptr[Void]?, wp: Usize, lp: Isize) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  (&self_p.notify).set_notify_callback_function(f, wp, lp)
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_set_notify_cb_if(raw: Ptr[Void]?, cb: Ptr[Void]?, wp: Usize, lp: Isize) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  (&self_p.notify).set_notify_callback_interface(cb, wp, lp)
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_set_notify_win32_ev(raw: Ptr[Void]?) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  (&self_p.notify).set_notify_win32_event()
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_wait_notify(raw: Ptr[Void]?, ms: U32) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  (&self_p.notify).wait_for_notify_event(ms)
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_get_handle(raw: Ptr[Void]?) -> Ptr[Void]?
+  if raw == nil
+    return nil
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  (&self_p.notify).get_notify_event_handle()
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_set_interest(raw: Ptr[Void]?, ev_i: U64, q_i: U64) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  (&self_p.events).set_interest(ev_i, q_i)
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_get_events(raw: Ptr[Void]?, c: U32, arr: Ptr[SpEvent]?, p_got: Ptr[U32]?) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  (&self_p.events).get_events(c, arr, p_got)
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_get_info(raw: Ptr[Void]?, p_info: Ptr[SpEventSourceInfo]?) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  (&self_p.events).get_info(p_info)
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_set_output(raw: Ptr[Void]?, out_p: Ptr[Void]?, allow: I32) -> I32
+  _ = raw
+  _ = out_p
+  _ = allow
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_get_out_ptr(raw: Ptr[Void]?, pp: Ptr[Ptr[Void]?]?) -> I32
+  _ = raw
+  if pp == nil
+    return abi.hr_e_pointer
+  end
+  pp.* = nil
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_pause(raw: Ptr[Void]?) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  _ = (&self_p.paused).fetch_add(1)
+  (&self_p.player).pause()
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_resume(raw: Ptr[Void]?) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  if (&self_p.paused).load() > 0
+    rem = (&self_p.paused).fetch_sub(1) - 1
+    if rem == 0
+      (&self_p.player).resume_playback()
+    end
+  end
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_set_voice(raw: Ptr[Void]?, tok: Ptr[Void]?) -> I32
+  _ = raw
+  _ = tok
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_get_voice(raw: Ptr[Void]?, pp_token: Ptr[Ptr[Void]?]?) -> I32
+  _ = raw
+  if pp_token == nil
+    return abi.hr_e_pointer
+  end
+  tok = token.create_default_token(false)
+  if tok != nil
+    pp_token.* = tok.as_ptr[Void]()
+    return abi.hr_s_ok
+  end
+  pp_token.* = nil
+  abi.hr_e_outofmemory
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def try_spawn_async_speak(self_p: Ptr[SpVoice], utf8_ptr: Ptr[U8], n: Usize, cfg: SynthConfig, gen: U32) -> Bool
+  job_v = crt.c_calloc(1, sizeof[AsyncSpeakJob]())
+  text_v = crt.c_malloc(n + 1)
+  if job_v != nil and text_v != nil
+    text_copy = text_v.as_ptr[U8]()
+    _ = crt.c_memcpy(text_v, utf8_ptr.as_ptr[Void](), n)
+    text_copy[n] = 0
+    job = job_v.as_ptr[AsyncSpeakJob]()
+    job.voice = self_p
+    job.text_buf = text_copy
+    job.text_len = n
+    job.stream_num = self_p.current_stream
+    job.cfg = cfg
+    job.generation = gen
+    _ = sp_voice_add_ref(self_p.as_ptr[Void]())
+    (&self_p.done_ev).reset()
+    _ = (&self_p.active_async).fetch_add(1)
+    fn_ptr = bitcast[Ptr[Void]](&async_speak_worker)
+    if winmm.spawn_thread(fn_ptr, job_v)
+      return true
+    end
+    _ = (&self_p.active_async).fetch_sub(1)
+    (&self_p.done_ev).set()
+    _ = sp_voice_release(self_p.as_ptr[Void]())
+  end
+  if text_v != nil
+    crt.c_free(text_v)
+  end
+  if job_v != nil
+    crt.c_free(job_v)
+  end
+  false
+end
+
+@[cfg(not(os = "windows"))]
+@[nogc]
+def try_spawn_async_speak(self_p: Ptr[SpVoice], utf8_ptr: Ptr[U8], n: Usize, cfg: SynthConfig, gen: U32) -> Bool
+  _ = self_p
+  _ = utf8_ptr
+  _ = n
+  _ = cfg
+  _ = gen
+  false
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_speak(raw: Ptr[Void]?, pwcs: Ptr[U16]?, dw_flags: U32, pul_stream_number: Ptr[U32]?) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+
+  if (dw_flags & abi.spf_purge_before_speak) != 0
+    _ = (&self_p.purge_gen).fetch_add(1)
+    (&self_p.cancel_flag).store(1)
+    (&self_p.player).purge()
+    (&self_p.cancel_flag).store(0)
+  end
+
+  self_p.last_stream_queued += 1
+  self_p.current_stream = self_p.last_stream_queued
+  if pul_stream_number != nil
+    pul_stream_number.* = self_p.current_stream
+  end
+
+  if pwcs == nil
+    return abi.hr_s_ok
+  end
+
+  utf8_v = crt.c_malloc(4096)
+  if utf8_v == nil
+    return abi.hr_e_outofmemory
+  end
+  utf8_buf = utf8_v.as_ptr[U8]()
+  n = winmm.utf16z_to_utf8_buf(pwcs, utf8_buf, 4096)
+  if n == 0
+    crt.c_free(utf8_v)
+    return abi.hr_s_ok
+  end
+
+  cfg = synth.default_synth_config()
+  cfg.rate = self_p.rate
+  cfg.volume = self_p.volume
+  gen = (&self_p.purge_gen).load()
+
+  if (dw_flags & abi.spf_async) != 0
+    if try_spawn_async_speak(self_p, utf8_buf, n, cfg, gen)
+      crt.c_free(utf8_v)
+      return abi.hr_s_ok
+    end
+  end
+
+  self_p.execute_speak_sync(utf8_buf, n, self_p.current_stream, cfg, gen)
+  crt.c_free(utf8_v)
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_speak_stream(raw: Ptr[Void]?, strm: Ptr[Void]?, flags: U32, pul_sn: Ptr[U32]?) -> I32
+  _ = raw
+  _ = strm
+  _ = flags
+  if pul_sn != nil
+    pul_sn.* = 0
+  end
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_get_status(raw: Ptr[Void]?, p_status: Ptr[SpVoiceStatus]?, ppsz_last_bm: Ptr[Ptr[U16]?]?) -> I32
+  if raw == nil or p_status == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  p_status.* = SpVoiceStatus.zero()
+  p_status.ul_current_stream = self_p.current_stream
+  p_status.ul_last_stream_queued = self_p.last_stream_queued
+  p_status.hr_last_result = abi.hr_s_ok
+  if (&self_p.active_async).load() > 0
+    p_status.dw_running_state = abi.sprs_is_speaking
+  else
+    p_status.dw_running_state = abi.sprs_done
+  end
+  if ppsz_last_bm != nil
+    ppsz_last_bm.* = nil
+  end
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_skip(raw: Ptr[Void]?, item_type: Ptr[U16]?, num_items: I32, pul_skipped: Ptr[U32]?) -> I32
+  _ = raw
+  _ = item_type
+  _ = num_items
+  if pul_skipped != nil
+    pul_skipped.* = 0
+  end
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_set_priority(raw: Ptr[Void]?, p: SpvPriority) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  self_p.priority = p
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_get_priority(raw: Ptr[Void]?, p: Ptr[SpvPriority]?) -> I32
+  if raw == nil or p == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  p.* = self_p.priority
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_set_alert_boundary(raw: Ptr[Void]?, b: SpEventEnum) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  self_p.alert_boundary = b
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_get_alert_boundary(raw: Ptr[Void]?, b: Ptr[SpEventEnum]?) -> I32
+  if raw == nil or b == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  b.* = self_p.alert_boundary
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_set_rate(raw: Ptr[Void]?, rate_adjust: I32) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  r = rate_adjust
+  if r < -10
+    r = -10
+  elsif r > 10
+    r = 10
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  self_p.rate = r
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_get_rate(raw: Ptr[Void]?, p_rate: Ptr[I32]?) -> I32
+  if raw == nil or p_rate == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  p_rate.* = self_p.rate
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_set_volume(raw: Ptr[Void]?, us_vol: U16) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  v = us_vol
+  if v > 100
+    v = 100
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  self_p.volume = v
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_get_volume(raw: Ptr[Void]?, pus_vol: Ptr[U16]?) -> I32
+  if raw == nil or pus_vol == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  pus_vol.* = self_p.volume
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_wait_until_done(raw: Ptr[Void]?, ms_timeout: U32) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  if (&self_p.active_async).load() == 0
+    return abi.hr_s_ok
+  end
+  if (&self_p.done_ev).wait(ms_timeout)
+    return abi.hr_s_ok
+  end
+  abi.hr_s_false
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_set_sync_timeout(raw: Ptr[Void]?, ms: U32) -> I32
+  if raw == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  self_p.sync_timeout_ms = ms
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_get_sync_timeout(raw: Ptr[Void]?, p_ms: Ptr[U32]?) -> I32
+  if raw == nil or p_ms == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpVoice]()
+  p_ms.* = self_p.sync_timeout_ms
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_is_ui_supported(raw: Ptr[Void]?, ui: Ptr[U16]?, ex: Ptr[Void]?, cb: U32, pf: Ptr[I32]?) -> I32
+  _ = raw
+  _ = ui
+  _ = ex
+  _ = cb
+  if pf == nil
+    return abi.hr_e_pointer
+  end
+  pf.* = abi.dll_false
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def sp_voice_display_ui(raw: Ptr[Void]?, hwnd: Ptr[Void]?, title: Ptr[U16]?, ui: Ptr[U16]?, ex: Ptr[Void]?, cb: U32) -> I32
+  _ = raw
+  _ = hwnd
+  _ = title
+  _ = ui
+  _ = ex
+  _ = cb
+  abi.hr_e_notimpl
+end
+
+const g_sp_voice_vtbl: ISpVoiceVtbl = ISpVoiceVtbl.new(
+  &sp_voice_qi,
+  &sp_voice_add_ref,
+  &sp_voice_release,
+  &sp_voice_set_notify_sink,
+  &sp_voice_set_notify_win_msg,
+  &sp_voice_set_notify_cb_fn,
+  &sp_voice_set_notify_cb_if,
+  &sp_voice_set_notify_win32_ev,
+  &sp_voice_wait_notify,
+  &sp_voice_get_handle,
+  &sp_voice_set_interest,
+  &sp_voice_get_events,
+  &sp_voice_get_info,
+  &sp_voice_set_output,
+  &sp_voice_get_out_ptr,
+  &sp_voice_get_out_ptr,
+  &sp_voice_pause,
+  &sp_voice_resume,
+  &sp_voice_set_voice,
+  &sp_voice_get_voice,
+  &sp_voice_speak,
+  &sp_voice_speak_stream,
+  &sp_voice_get_status,
+  &sp_voice_skip,
+  &sp_voice_set_priority,
+  &sp_voice_get_priority,
+  &sp_voice_set_alert_boundary,
+  &sp_voice_get_alert_boundary,
+  &sp_voice_set_rate,
+  &sp_voice_get_rate,
+  &sp_voice_set_volume,
+  &sp_voice_get_volume,
+  &sp_voice_wait_until_done,
+  &sp_voice_set_sync_timeout,
+  &sp_voice_get_sync_timeout,
+  &sp_voice_is_ui_supported,
+  &sp_voice_display_ui
+)
+
+@[repr(U32)]
+enum ClassKind
+  sp_voice = 0
+  sp_inproc_recognizer = 1
+  sp_shared_recognizer = 2
+  sp_object_token_category = 3
+  sp_object_token = 4
+end
+
+@[repr(C)]
+struct ClassFactory
+  lp_vtbl: Ptr[IClassFactoryVtbl]
+  kind: ClassKind
+end
+
+@[nogc]
+@[callconv("winapi")]
+def cf_qi(raw: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil or riid == nil
+    return abi.hr_e_pointer
+  end
+  ppv.* = nil
+  if abi.guid_eql(riid, &abi.iid_iunknown) or abi.guid_eql(riid, &abi.iid_iclass_factory)
+    ppv.* = raw
+    return abi.hr_s_ok
+  end
+  abi.hr_e_nointerface
+end
+
+@[nogc]
+@[callconv("winapi")]
+def cf_add_ref(raw: Ptr[Void]?) -> U32
+  _ = raw
+  2
+end
+
+@[nogc]
+@[callconv("winapi")]
+def cf_release(raw: Ptr[Void]?) -> U32
+  _ = raw
+  1
+end
+
+@[nogc]
+@[callconv("winapi")]
+def cf_create_instance(raw: Ptr[Void]?, p_unk_outer: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if raw == nil or ppv == nil or riid == nil
+    return abi.hr_e_pointer
+  end
+  ppv.* = nil
+  if p_unk_outer != nil
+    return abi.hr_class_e_noaggregation
+  end
+
+  self_p = raw.as_ptr[ClassFactory]()
+  unk_raw: Ptr[Void]? = nil
+  match self_p.kind
+  when .sp_voice
+    v = create_sp_voice()
+    if v != nil
+      unk_raw = v.as_ptr[Void]()
+    end
+  when .sp_inproc_recognizer
+    r = reco.create_recognizer(false)
+    if r != nil
+      unk_raw = r.as_ptr[Void]()
+    end
+  when .sp_shared_recognizer
+    r = reco.create_recognizer(true)
+    if r != nil
+      unk_raw = r.as_ptr[Void]()
+    end
+  when .sp_object_token_category
+    c = token.create_token_category()
+    if c != nil
+      unk_raw = c.as_ptr[Void]()
+    end
+  when .sp_object_token
+    t = token.create_default_token(false)
+    if t != nil
+      unk_raw = t.as_ptr[Void]()
+    end
+  end
+  if unk_raw == nil
+    return abi.hr_e_outofmemory
+  end
+
+  unk = unk_raw.as_ptr[IUnknown]()
+  hr = unk.lp_vtbl.query_interface(unk_raw, riid, ppv)
+  _ = unk.lp_vtbl.release(unk_raw)
+  hr
+end
+
+@[nogc]
+@[callconv("winapi")]
+def cf_lock_server(raw: Ptr[Void]?, f_lock: I32) -> I32
+  _ = raw
+  state.lock_server(f_lock != abi.dll_false)
+  abi.hr_s_ok
+end
+
+const g_factory_vtbl: IClassFactoryVtbl = IClassFactoryVtbl.new(
+  &cf_qi,
+  &cf_add_ref,
+  &cf_release,
+  &cf_create_instance,
+  &cf_lock_server
+)
+
+const g_cf_voice: ClassFactory = ClassFactory.new(&g_factory_vtbl, ClassKind.sp_voice)
+const g_cf_inproc: ClassFactory = ClassFactory.new(&g_factory_vtbl, ClassKind.sp_inproc_recognizer)
+const g_cf_shared: ClassFactory = ClassFactory.new(&g_factory_vtbl, ClassKind.sp_shared_recognizer)
+const g_cf_cat: ClassFactory = ClassFactory.new(&g_factory_vtbl, ClassKind.sp_object_token_category)
+const g_cf_tok: ClassFactory = ClassFactory.new(&g_factory_vtbl, ClassKind.sp_object_token)
+
+@[nogc]
+def get_class_object(rclsid: Ptr[Guid]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil or rclsid == nil or riid == nil
+    return abi.hr_e_pointer
+  end
+  ppv.* = nil
+
+  f: Ptr[ClassFactory]? = nil
+  if abi.guid_eql(rclsid, &abi.clsid_sp_voice)
+    f = &g_cf_voice
+  elsif abi.guid_eql(rclsid, &abi.clsid_sp_inproc_recognizer)
+    f = &g_cf_inproc
+  elsif abi.guid_eql(rclsid, &abi.clsid_sp_shared_recognizer)
+    f = &g_cf_shared
+  elsif abi.guid_eql(rclsid, &abi.clsid_sp_object_token_category)
+    f = &g_cf_cat
+  elsif abi.guid_eql(rclsid, &abi.clsid_sp_object_token)
+    f = &g_cf_tok
+  else
+    return abi.hr_class_e_classnotavailable
+  end
+
+  if f == nil
+    return abi.hr_class_e_classnotavailable
+  end
+  f.lp_vtbl.query_interface(f.as_ptr[Void](), riid, ppv)
+end

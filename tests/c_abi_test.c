@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2026 buntatoes
  *
- * C-ABI parity test verifying libtonic.so exports from Tonic D prototype.
+ * C-ABI parity test verifying libtonic.so exports from Tonic.
  */
 #include <assert.h>
 #include <stddef.h>

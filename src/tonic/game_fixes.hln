@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Tonic 3-Tier Layered Speech Router (Game -> Engine -> Core).
+
+import "tonic/c_rt" as crt
+import "tonic/games/types" as types
+import "tonic/engines/registry" as engines
+import "tonic/games/registry" as games
+
+@[nogc]
+def resolve_policy(eng: EngineProfile, game: GameProfile) -> CorePolicy
+  types.default_core_policy.apply(eng.overrides).apply(game.overrides)
+end
+
+g_active_exe_buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+g_active_exe_len: Usize = 0
+g_active_profile: GameProfile = GameProfile.new("", "", "", EngineKind.generic, GameStatus.unverified, PolicyOverrides.new(false, false, false, false))
+g_active_engine: EngineProfile = EngineProfile.new(EngineKind.generic, "generic", PolicyOverrides.new(false, false, false, false))
+g_resolved_policy: CorePolicy = CorePolicy.new(false, false)
+
+@[nogc]
+def bind_profile(profile: GameProfile) -> Void
+  g_active_profile = profile
+  g_active_engine = engines.resolve(profile.engine)
+  g_resolved_policy = resolve_policy(g_active_engine, profile)
+end
+
+@[nogc]
+def set_active_process_with_engine(appid: String, path_or_name: String, engine_hint: String) -> Void
+  start: Usize = 0
+  p = path_or_name.cstr
+  plen = path_or_name.len
+  i: Usize = 0
+  while i < plen
+    ch = p[i]
+    if ch == 47 or ch == 92
+      start = i + 1
+    end
+    i += 1
+  end
+
+  base_len = plen - start
+  n = base_len
+  if n >= 255
+    n = 255
+  end
+  if n > 0
+    _ = crt.c_memcpy((&g_active_exe_buf[0]).as_ptr[Void](), p.offset(start.to_isize).as_ptr[Void](), n)
+  end
+  g_active_exe_buf[n] = 0
+  g_active_exe_len = n
+
+  prof = games.resolve(appid.cstr, appid.len, &g_active_exe_buf[0], n)
+  if prof.name.len == 0 and engine_hint.len > 0
+    prof.engine = engines.parse_slug(engine_hint.cstr, engine_hint.len)
+  end
+  bind_profile(prof)
+end
+
+@[nogc]
+def active_policy() -> CorePolicy
+  g_resolved_policy
+end
+
+@[nogc]
+def active_profile() -> GameProfile
+  g_active_profile
+end
+
+@[nogc]
+def active_engine() -> EngineProfile
+  g_active_engine
+end

@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Native C ABI exports for libtonic.so.
+
+import "tonic/c_rt" as crt
+import "tonic/tts/synth" as synth
+import "tonic/tts/ssml" as ssml
+import "tonic/asr/grammar" as grammar
+import "tonic/host/bridge" as bridge
+import "tonic/game_fixes" as game_fixes
+import "tonic/sapi/voice" as voice
+
+const tonic_version_str: String = "0.1.0-dev"
+
+@[nogc]
+@[visibility("default")]
+@[export("tonic_version")]
+def tonic_version() -> Ptr[U8]
+  tonic_version_str.cstr
+end
+
+@[nogc]
+@[visibility("default")]
+@[export("tonic_sample_rate")]
+def tonic_sample_rate() -> U32
+  synth.sample_rate
+end
+
+@[nogc]
+@[visibility("default")]
+@[export("tonic_synthesize_pcm16")]
+def tonic_synthesize_pcm16(text_ptr: Ptr[U8]?, rate: I32, volume: U16, out_samples: Ptr[Ptr[I16]?]?, out_count: Ptr[Usize]?) -> I32
+  if out_samples == nil or out_count == nil
+    return -1
+  end
+  out_samples.* = nil
+  out_count.* = 0
+  if text_ptr == nil
+    return -1
+  end
+
+  text_len = crt.c_strlen(text_ptr)
+  buf = synth.pcm_buffer_init()
+  cfg = synth.default_synth_config()
+  cfg.rate = rate
+  cfg.volume = volume
+  if !ssml.synthesize_ssml_or_text_pcm16(text_ptr, text_len, cfg, &buf)
+    (&buf).release()
+    return -2
+  end
+  if buf.len == 0
+    (&buf).release()
+    return 0
+  end
+  out_samples.* = buf.ptr
+  out_count.* = buf.len
+  0
+end
+
+@[nogc]
+@[visibility("default")]
+@[export("tonic_free_pcm16")]
+def tonic_free_pcm16(ptr: Ptr[I16]?, count: Usize) -> Void
+  if ptr != nil and count > 0
+    crt.c_free(ptr.as_ptr[Void]())
+  end
+end

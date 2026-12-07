@@ -1,0 +1,477 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Native H unit and contract test suite for Tonic.
+
+import "std/test" as t
+import "tonic/c_rt" as crt
+import "tonic/com/abi" as abi
+import "tonic/tts/phonemes" as ph
+import "tonic/tts/synth" as synth
+import "tonic/tts/ssml" as ssml
+import "tonic/asr/mfcc" as mfcc
+import "tonic/asr/srgs" as srgs
+import "tonic/asr/grammar" as gram
+import "tonic/host/bridge" as bridge
+import "tonic/games/types" as gtypes
+import "tonic/engines/registry" as eng_reg
+import "tonic/game_fixes" as gfixes
+import "tonic/sapi/state" as sapi_state
+import "tonic/sapi/winmm" as winmm
+import "tonic/sapi/notify" as notify
+import "tonic/sapi/token" as token
+import "tonic/sapi/result" as result
+import "tonic/sapi/recognizer" as reco
+import "tonic/sapi/voice" as voice
+import "tonic/root" as root
+
+def test_com_abi_guids_and_refcount() -> Void
+  t.assert(abi.guid_eql(&abi.clsid_sp_voice, &abi.clsid_sp_voice), "CLSID SpVoice equals itself")
+  t.assert(!abi.guid_eql(&abi.clsid_sp_inproc_recognizer, &abi.clsid_sp_shared_recognizer), "distinct recognizer CLSIDs")
+  t.assert(abi.hr_succeeded(abi.hr_s_ok), "S_OK succeeded")
+  t.assert(abi.hr_failed(abi.hr_e_pointer), "E_POINTER failed")
+
+  rc = ComRefCount.zero()
+  (&rc.count).store(1)
+  t.assert_eq_i64((&rc).add_ref().to_i64, 2, "ComRefCount add_ref -> 2")
+  t.assert_eq_i64((&rc).release().to_i64, 1, "ComRefCount release -> 1")
+  t.assert_eq_i64((&rc).load().to_i64, 1, "ComRefCount load == 1")
+end
+
+def test_phonemes_text_to_phonemes() -> Void
+  buf = StaticArray[Phoneme, 64].zero()
+  s = "Hello 42!"
+  n = ph.text_to_phonemes(s.cstr, s.len, &buf[0], 64)
+  t.assert(n > 5, "Hello 42! produces > 5 phonemes")
+  t.assert(buf[0] == Phoneme.hh, "starts with hh phoneme")
+
+  dg = "ship church thin phone ring"
+  dn = ph.text_to_phonemes(dg.cstr, dg.len, &buf[0], 64)
+  t.assert(dn > 10, "digraph phrase produces > 10 phonemes")
+  t.assert(buf[0] == Phoneme.sh, "ship starts with sh")
+end
+
+def test_tts_synth_and_wav() -> Void
+  buf = synth.pcm_buffer_init()
+  cfg = synth.default_synth_config()
+  txt = "Systems online."
+  t.assert(synth.synthesize_text_pcm16(txt.cstr, txt.len, cfg, &buf), "synthesize_text_pcm16 ok")
+  t.assert(buf.len > 2000, "synthesized PCM length > 2000")
+
+  wav_len: Usize = 0
+  wav = synth.encode_wav_alloc(buf.ptr, buf.len, synth.sample_rate, &wav_len)
+  t.assert(wav != nil, "encode_wav_alloc non-nil")
+  if wav != nil
+    t.assert_eq_u64(wav_len.to_u64, (44 + buf.len * 2).to_u64, "WAV byte length matches 44 + 2*samples")
+    t.assert(wav[0] == 82 and wav[1] == 73 and wav[2] == 70 and wav[3] == 70, "RIFF magic")
+    t.assert(wav[8] == 87 and wav[9] == 65 and wav[10] == 86 and wav[11] == 69, "WAVE magic")
+    crt.c_free(wav.as_ptr[Void]())
+  end
+  (&buf).release()
+end
+
+def test_tts_ssml_prosody_and_break() -> Void
+  buf = synth.pcm_buffer_init()
+  cfg = synth.default_synth_config()
+  markup = "<speak>Shields <break time=\"150ms\"/> <prosody pitch=\"high\">online</prosody></speak>"
+  t.assert(ssml.synthesize_ssml_or_text_pcm16(markup.cstr, markup.len, cfg, &buf), "SSML synthesis ok")
+  t.assert(buf.len > 4000, "SSML output includes break silence and speech")
+  (&buf).release()
+end
+
+def test_asr_mfcc_and_dtw() -> Void
+  tone_a = StaticArray[I16, 512].zero()
+  tone_b = StaticArray[I16, 512].zero()
+  i: Usize = 0
+  while i < 512
+    tone_a[i] = (8000.0 * crt.c_sinf(2.0 * mfcc.pi_f32 * 440.0 * i.to_f32 / 16000.0)).to_i16
+    tone_b[i] = (8000.0 * crt.c_sinf(2.0 * mfcc.pi_f32 * 1800.0 * i.to_f32 / 16000.0)).to_i16
+    i += 1
+  end
+  mfcc_a = StaticArray[F32, 13].zero()
+  mfcc_b = StaticArray[F32, 13].zero()
+  mfcc.compute_frame_mfcc(&tone_a[0], 512, 16000.0, &mfcc_a[0])
+  mfcc.compute_frame_mfcc(&tone_b[0], 512, 16000.0, &mfcc_b[0])
+
+  self_dist = mfcc.banded_dtw_distance(&mfcc_a[0], 1, &mfcc_a[0], 1, mfcc.num_cepstral, 2)
+  diff_dist = mfcc.banded_dtw_distance(&mfcc_a[0], 1, &mfcc_b[0], 1, mfcc.num_cepstral, 2)
+  t.assert(self_dist < 0.0001, "self DTW distance near zero")
+  t.assert(diff_dist > 0.1, "distinct tone DTW distance > 0.1")
+end
+
+def test_asr_srgs_parsers() -> Void
+  srgs_xml = "<grammar><rule id=\"cmd\"><one-of><item>attack</item><item>hold position</item></one-of></rule></grammar>"
+  g1_v = crt.c_calloc(1, sizeof[ParsedGrammar]())
+  t.assert(g1_v != nil, "alloc g1")
+  if g1_v != nil
+    g1 = g1_v.as_ptr[ParsedGrammar]()
+    t.assert(srgs.parse_grammar_bytes(srgs_xml.cstr, srgs_xml.len, g1), "parse W3C SRGS XML")
+    t.assert_eq_u64(g1.count.to_u64, 2, "W3C SRGS phrase count == 2")
+    crt.c_free(g1_v)
+  end
+
+  sapi_xml = "<GRAMMAR><RULE NAME=\"main\"><L><P>reload</P><P>extract</P></L></RULE></GRAMMAR>"
+  g2_v = crt.c_calloc(1, sizeof[ParsedGrammar]())
+  t.assert(g2_v != nil, "alloc g2")
+  if g2_v != nil
+    g2 = g2_v.as_ptr[ParsedGrammar]()
+    t.assert(srgs.parse_grammar_bytes(sapi_xml.cstr, sapi_xml.len, g2), "parse SAPI 5 XML")
+    t.assert_eq_u64(g2.count.to_u64, 2, "SAPI 5 XML phrase count == 2")
+    crt.c_free(g2_v)
+  end
+
+  # UTF-16LE XML with BOM
+  u16_src = "<grammar><item>yes</item><item>no</item></grammar>"
+  u16_len = 2 + u16_src.len * 2
+  u16_v = crt.c_calloc(1, u16_len)
+  g4_v = crt.c_calloc(1, sizeof[ParsedGrammar]())
+  if u16_v != nil and g4_v != nil
+    u16_b = u16_v.as_ptr[U8]()
+    u16_b[0] = 0xFF
+    u16_b[1] = 0xFE
+    k: Usize = 0
+    while k < u16_src.len
+      u16_b[2 + k * 2] = u16_src.cstr[k]
+      u16_b[2 + k * 2 + 1] = 0
+      k += 1
+    end
+    g4 = g4_v.as_ptr[ParsedGrammar]()
+    t.assert(srgs.parse_grammar_bytes(u16_b, u16_len, g4), "parse UTF-16LE SRGS XML")
+    t.assert_eq_u64(g4.count.to_u64, 2, "UTF-16LE SRGS phrase count == 2")
+  end
+  if u16_v != nil
+    crt.c_free(u16_v)
+  end
+  if g4_v != nil
+    crt.c_free(g4_v)
+  end
+
+  # Reject binary SAPI CFG blob
+  bin_blob: StaticArray[U8, 8] = [0x01, 0x00, 0x04, 0x00, 0x10, 0x00, 0x02, 0x03]
+  g3_v = crt.c_calloc(1, sizeof[ParsedGrammar]())
+  if g3_v != nil
+    g3 = g3_v.as_ptr[ParsedGrammar]()
+    t.assert(!srgs.parse_grammar_bytes(&bin_blob[0], 8, g3), "reject binary CFG blob")
+    crt.c_free(g3_v)
+  end
+end
+
+def test_asr_grammar_recognizer() -> Void
+  rec_v = crt.c_calloc(1, sizeof[GrammarRecognizer]())
+  t.assert(rec_v != nil, "alloc GrammarRecognizer")
+  if rec_v == nil
+    return
+  end
+  rec = rec_v.as_ptr[GrammarRecognizer]()
+  pg = &rec.grammar
+  p0 = "attack"
+  p1 = "retreat"
+  t.assert(pg.add_phrase(p0.cstr, p0.len), "add attack phrase")
+  t.assert(pg.add_phrase(p1.cstr, p1.len), "add retreat phrase")
+  t.assert(rec.build_templates(), "build acoustic templates")
+
+  spoken = synth.pcm_buffer_init()
+  cfg = synth.default_synth_config()
+  t.assert(synth.synthesize_text_pcm16(p0.cstr, p0.len, cfg, &spoken), "synthesize query phrase")
+  m = rec.recognize_pcm16(spoken.ptr, spoken.len, synth.sample_rate, 0.5)
+  t.assert(m.matched, "recognized spoken phrase")
+  t.assert_eq_u64(m.phrase_idx.to_u64, 0, "matched phrase index 0 (attack)")
+  t.assert(m.confidence > 0.9, "recognition confidence > 0.9")
+
+  (&spoken).release()
+  rec.release()
+  crt.c_free(rec_v)
+end
+
+def test_host_bridge() -> Void
+  hb = bridge.init_bridge()
+  st = (&hb).status()
+  t.assert(st.backend == BackendKind.host_speechd or st.backend == BackendKind.builtin_formant, "valid host bridge backend")
+  (&hb).deinit()
+end
+
+def test_three_tier_game_engine_routing() -> Void
+  gfixes.set_active_process_with_engine("2784470", "C:\\Games\\9 Kings\\9Kings.exe", "")
+  t.assert(gfixes.active_profile().engine == EngineKind.unity, "9 Kings -> unity")
+  t.assert(!gfixes.active_policy().force_sync_speak, "9 Kings default force_sync_speak false")
+  t.assert(!gfixes.active_policy().relaxed_asr_threshold, "9 Kings default relaxed_asr_threshold false")
+
+  gfixes.set_active_process_with_engine("2379780", "Balatro.exe", "")
+  t.assert(gfixes.active_profile().engine == EngineKind.sdl_love, "Balatro -> sdl_love")
+
+  gfixes.set_active_process_with_engine("548430", "FSD-Win64-Shipping.exe", "")
+  t.assert(gfixes.active_profile().engine == EngineKind.ue4, "DRG -> ue4")
+
+  gfixes.set_active_process_with_engine("739630", "Phasmophobia.exe", "")
+  t.assert(gfixes.active_profile().engine == EngineKind.unity, "Phasmophobia -> unity")
+
+  gfixes.set_active_process_with_engine("374320", "DarkSoulsIII.exe", "")
+  t.assert(gfixes.active_profile().engine == EngineKind.generic, "DS3 -> generic")
+
+  # Engine hint fallback for unregistered title
+  gfixes.set_active_process_with_engine("9999999", "UnknownGame.exe", "ue5")
+  t.assert(gfixes.active_profile().engine == EngineKind.ue5, "unknown title inherits engine hint ue5")
+  t.assert_eq_str(gfixes.active_engine().slug, "ue5", "active engine slug ue5")
+
+  # Policy precedence: Game overrides Engine overrides Core
+  eng_ov = EngineProfile.new(EngineKind.unity, "unity", PolicyOverrides.new(true, true, true, true))
+  game_ov = GameProfile.new("1", "Test", "test.exe", EngineKind.unity, GameStatus.playable, PolicyOverrides.new(true, false, false, false))
+  pol = gfixes.resolve_policy(eng_ov, game_ov)
+  t.assert(!pol.force_sync_speak, "game override wins over engine override")
+  t.assert(pol.relaxed_asr_threshold, "unset game field inherits engine override")
+end
+
+def test_sapi_winmm_utf16_and_event() -> Void
+  s = "Tonic"
+  p = winmm.co_task_mem_alloc_utf16z(s.cstr, s.len)
+  t.assert(p != nil, "co_task_mem_alloc_utf16z non-nil")
+  if p != nil
+    t.assert_eq_i64(p[0].to_i64, 84, "UTF-16 char 0 == 'T'")
+    t.assert_eq_i64(p[5].to_i64, 0, "UTF-16 NUL terminator")
+    back = StaticArray[U8, 16].zero()
+    bn = winmm.utf16z_to_utf8_buf(p, &back[0], 16)
+    t.assert_eq_u64(bn.to_u64, 5, "utf16z_to_utf8_buf len == 5")
+    t.assert_eq_i64(back[0].to_i64, 84, "roundtrip char 0 == 'T'")
+    winmm.co_task_mem_free(p.as_ptr[Void]())
+  end
+
+  ev = WinEvent.zero()
+  t.assert((&ev).init_event(false, false), "WinEvent init")
+  (&ev).set()
+  t.assert((&ev).wait(0), "WinEvent signaled wait succeeds")
+  (&ev).deinit()
+end
+
+def test_sapi_notify_and_event_queue() -> Void
+  ns = NotifyState.zero()
+  t.assert_eq_i64((&ns).set_notify_win32_event().to_i64, abi.hr_s_ok.to_i64, "set_notify_win32_event S_OK")
+
+  eq_v = crt.c_calloc(1, sizeof[EventQueue]())
+  t.assert(eq_v != nil, "alloc EventQueue")
+  if eq_v != nil
+    eq = eq_v.as_ptr[EventQueue]()
+    eq.init_defaults()
+    ev = SpEvent.zero()
+    ev.e_event_id = SpEventEnum.spei_end_input_stream.to_u16
+    eq.push(ev, &ns)
+    t.assert_eq_i64((&ns).wait_for_notify_event(0).to_i64, abi.hr_s_ok.to_i64, "notify event triggered")
+
+    out_ev = SpEvent.zero()
+    got: U32 = 0
+    _ = eq.get_events(1, &out_ev, &got)
+    t.assert_eq_i64(got.to_i64, 1, "fetched 1 event")
+    t.assert_eq_i64(out_ev.e_event_id.to_i64, SpEventEnum.spei_end_input_stream.to_u16.to_i64, "event id matches")
+    crt.c_free(eq_v)
+  end
+  (&ns).deinit()
+end
+
+def test_sapi_object_token_category_and_enum() -> Void
+  cat = token.create_token_category()
+  t.assert(cat != nil, "create_token_category non-nil")
+  if cat == nil
+    return
+  end
+  cat_raw = cat.as_ptr[Void]()
+  enum_ptr: Ptr[Void]? = nil
+  t.assert_eq_i64(cat.lp_vtbl.enum_tokens(cat_raw, nil, nil, &enum_ptr).to_i64, abi.hr_s_ok.to_i64, "EnumTokens S_OK")
+  t.assert(enum_ptr != nil, "enum_ptr non-nil")
+  if enum_ptr != nil
+    en = enum_ptr.as_ptr[SpObjectTokenEnum]()
+    count: U32 = 0
+    t.assert_eq_i64(en.lp_vtbl.get_count(enum_ptr, &count).to_i64, abi.hr_s_ok.to_i64, "GetCount S_OK")
+    t.assert_eq_i64(count.to_i64, 1, "token count == 1")
+
+    tok_ptr: Ptr[Void]? = nil
+    fetched: U32 = 0
+    t.assert_eq_i64(en.lp_vtbl.enum_next(enum_ptr, 1, &tok_ptr, &fetched).to_i64, abi.hr_s_ok.to_i64, "Next S_OK")
+    t.assert_eq_i64(fetched.to_i64, 1, "fetched == 1")
+    if tok_ptr != nil
+      tok = tok_ptr.as_ptr[SpObjectToken]()
+      id_str: Ptr[U16]? = nil
+      t.assert_eq_i64(tok.lp_vtbl.get_id(tok_ptr, &id_str).to_i64, abi.hr_s_ok.to_i64, "GetId S_OK")
+      t.assert(id_str != nil, "id_str non-nil")
+      if id_str != nil
+        winmm.co_task_mem_free(id_str.as_ptr[Void]())
+      end
+      vendor_k: Ptr[U16] = utf16("Vendor")
+      vendor_v: Ptr[U16]? = nil
+      t.assert_eq_i64(tok.lp_vtbl.get_string_value(tok_ptr, vendor_k, &vendor_v).to_i64, abi.hr_s_ok.to_i64, "GetStringValue(Vendor) S_OK")
+      if vendor_v != nil
+        t.assert_eq_i64(vendor_v[0].to_i64, 84, "Vendor starts with 'T'")
+        winmm.co_task_mem_free(vendor_v.as_ptr[Void]())
+      end
+      _ = tok.lp_vtbl.release(tok_ptr)
+    end
+    _ = en.lp_vtbl.release(enum_ptr)
+  end
+  _ = cat.lp_vtbl.release(cat_raw)
+  t.assert(sapi_state.can_unload_now(), "can_unload_now true after token lifecycle")
+end
+
+def test_sapi_reco_result_phrase_and_text() -> Void
+  txt_s = "attack"
+  rule_s = "cmd"
+  r = result.create_reco_result(nil, txt_s.cstr, txt_s.len, rule_s.cstr, rule_s.len, 0.92)
+  t.assert(r != nil, "create_reco_result non-nil")
+  if r == nil
+    return
+  end
+  r_raw = r.as_ptr[Void]()
+  txt: Ptr[U16]? = nil
+  t.assert_eq_i64(r.lp_vtbl.get_text(r_raw, 0, abi.sp_getwholephrase, abi.dll_true, &txt, nil).to_i64, abi.hr_s_ok.to_i64, "GetText S_OK")
+  t.assert(txt != nil, "GetText non-nil")
+  if txt != nil
+    t.assert_eq_i64(txt[0].to_i64, 97, "GetText starts with 'a'")
+    winmm.co_task_mem_free(txt.as_ptr[Void]())
+  end
+
+  ph_ptr: Ptr[SpPhrase]? = nil
+  t.assert_eq_i64(r.lp_vtbl.get_phrase(r_raw, &ph_ptr).to_i64, abi.hr_s_ok.to_i64, "GetPhrase S_OK")
+  t.assert(ph_ptr != nil, "GetPhrase non-nil")
+  if ph_ptr != nil
+    t.assert_eq_i64((&ph_ptr.rule).ul_count_of_elements.to_i64, 1, "SPPHRASE element count == 1")
+    winmm.co_task_mem_free(ph_ptr.as_ptr[Void]())
+  end
+  t.assert_eq_i64(r.lp_vtbl.release(r_raw).to_i64, 0, "SpRecoResult released to 0")
+  t.assert(sapi_state.can_unload_now(), "can_unload_now true after reco result")
+end
+
+def test_sapi_recognizer_context_grammar_emulate() -> Void
+  rec = reco.create_recognizer(false)
+  t.assert(rec != nil, "create_recognizer non-nil")
+  if rec == nil
+    return
+  end
+  rec_raw = rec.as_ptr[Void]()
+  t.assert_eq_i64(rec.lp_vtbl.is_shared_instance(rec_raw).to_i64, abi.hr_s_false.to_i64, "inproc IsSharedInstance S_FALSE")
+
+  ctx_ptr: Ptr[Void]? = nil
+  t.assert_eq_i64(rec.lp_vtbl.create_reco_context(rec_raw, &ctx_ptr).to_i64, abi.hr_s_ok.to_i64, "CreateRecoContext S_OK")
+  t.assert(ctx_ptr != nil, "ctx_ptr non-nil")
+  if ctx_ptr != nil
+    ctx = ctx_ptr.as_ptr[SpRecoContext]()
+    t.assert_eq_i64(ctx.lp_vtbl.set_notify_win32_event(ctx_ptr).to_i64, abi.hr_s_ok.to_i64, "ctx SetNotifyWin32Event S_OK")
+
+    gram_ptr: Ptr[Void]? = nil
+    t.assert_eq_i64(ctx.lp_vtbl.create_grammar(ctx_ptr, 1, &gram_ptr).to_i64, abi.hr_s_ok.to_i64, "CreateGrammar S_OK")
+    if gram_ptr != nil
+      g = gram_ptr.as_ptr[SpRecoGrammar]()
+      word_w: Ptr[U16] = utf16("attack")
+      t.assert_eq_i64(g.lp_vtbl.add_word_transition(gram_ptr, nil, nil, word_w, nil, 0, 1.0, nil).to_i64, abi.hr_s_ok.to_i64, "AddWordTransition S_OK")
+      t.assert_eq_i64(g.lp_vtbl.commit(gram_ptr, 0).to_i64, abi.hr_s_ok.to_i64, "Commit S_OK")
+
+      emu_t = "attack"
+      emu_r = "cmd"
+      emu = result.create_reco_result(ctx_ptr, emu_t.cstr, emu_t.len, emu_r.cstr, emu_r.len, 1.0)
+      t.assert(emu != nil, "create emulate phrase")
+      if emu != nil
+        emu_raw = emu.as_ptr[Void]()
+        t.assert_eq_i64(rec.lp_vtbl.emulate_recognition(rec_raw, emu_raw).to_i64, abi.hr_s_ok.to_i64, "EmulateRecognition S_OK")
+        _ = emu.lp_vtbl.release(emu_raw)
+      end
+
+      ev = SpEvent.zero()
+      got: U32 = 0
+      _ = ctx.lp_vtbl.get_events(ctx_ptr, 1, &ev, &got)
+      t.assert_eq_i64(got.to_i64, 1, "received 1 recognition event")
+      t.assert_eq_i64(ev.e_event_id.to_i64, SpEventEnum.spei_recognition.to_u16.to_i64, "event is SPEI_RECOGNITION")
+      if ev.l_param != 0
+        got_res_raw = bitcast[Ptr[Void]](ev.l_param.to_usize)
+        got_res = got_res_raw.as_ptr[SpRecoResult]()
+        _ = got_res.lp_vtbl.release(got_res_raw)
+      end
+      _ = g.lp_vtbl.release(gram_ptr)
+    end
+    _ = ctx.lp_vtbl.release(ctx_ptr)
+  end
+  _ = rec.lp_vtbl.release(rec_raw)
+  t.assert(sapi_state.can_unload_now(), "can_unload_now true after recognizer lifecycle")
+end
+
+def test_sapi_class_factory_and_sp_voice() -> Void
+  clsids: StaticArray[Guid, 5] = [
+    abi.clsid_sp_voice,
+    abi.clsid_sp_inproc_recognizer,
+    abi.clsid_sp_shared_recognizer,
+    abi.clsid_sp_object_token_category,
+    abi.clsid_sp_object_token
+  ]
+  i: Usize = 0
+  while i < 5
+    f_ptr: Ptr[Void]? = nil
+    t.assert_eq_i64(voice.get_class_object(&clsids[i], &abi.iid_iclass_factory, &f_ptr).to_i64, abi.hr_s_ok.to_i64, "get_class_object S_OK")
+    t.assert(f_ptr != nil, "factory non-nil")
+    if f_ptr != nil
+      cf = f_ptr.as_ptr[IClassFactory]()
+      obj: Ptr[Void]? = nil
+      t.assert_eq_i64(cf.lp_vtbl.create_instance(f_ptr, nil, &abi.iid_iunknown, &obj).to_i64, abi.hr_s_ok.to_i64, "CreateInstance IUnknown S_OK")
+      t.assert(obj != nil, "COM object non-nil")
+      if obj != nil
+        unk = obj.as_ptr[IUnknown]()
+        t.assert_eq_i64(unk.lp_vtbl.release(obj).to_i64, 0, "object released cleanly")
+      end
+    end
+    i += 1
+  end
+
+  vf_ptr: Ptr[Void]? = nil
+  t.assert_eq_i64(voice.get_class_object(&abi.clsid_sp_voice, &abi.iid_iclass_factory, &vf_ptr).to_i64, abi.hr_s_ok.to_i64, "SpVoice factory S_OK")
+  if vf_ptr != nil
+    vcf = vf_ptr.as_ptr[IClassFactory]()
+    v_ptr: Ptr[Void]? = nil
+    t.assert_eq_i64(vcf.lp_vtbl.create_instance(vf_ptr, nil, &abi.iid_isp_voice, &v_ptr).to_i64, abi.hr_s_ok.to_i64, "CreateInstance ISpVoice S_OK")
+    if v_ptr != nil
+      v = v_ptr.as_ptr[SpVoice]()
+      t.assert_eq_i64(v.lp_vtbl.set_notify_win32_event(v_ptr).to_i64, abi.hr_s_ok.to_i64, "SetNotifyWin32Event S_OK")
+
+      # Rate & volume clamping
+      t.assert_eq_i64(v.lp_vtbl.set_rate(v_ptr, 25).to_i64, abi.hr_s_ok.to_i64, "SetRate S_OK")
+      got_rate: I32 = 0
+      _ = v.lp_vtbl.get_rate(v_ptr, &got_rate)
+      t.assert_eq_i64(got_rate.to_i64, 10, "SetRate clamped to 10")
+      _ = v.lp_vtbl.set_rate(v_ptr, 0)
+
+      t.assert_eq_i64(v.lp_vtbl.set_volume(v_ptr, 200).to_i64, abi.hr_s_ok.to_i64, "SetVolume S_OK")
+      got_vol: U16 = 0
+      _ = v.lp_vtbl.get_volume(v_ptr, &got_vol)
+      t.assert_eq_i64(got_vol.to_i64, 100, "SetVolume clamped to 100")
+
+      tok_ptr: Ptr[Void]? = nil
+      t.assert_eq_i64(v.lp_vtbl.get_voice(v_ptr, &tok_ptr).to_i64, abi.hr_s_ok.to_i64, "GetVoice S_OK")
+      t.assert(tok_ptr != nil, "GetVoice token non-nil")
+      if tok_ptr != nil
+        t_unk = tok_ptr.as_ptr[IUnknown]()
+        _ = t_unk.lp_vtbl.release(tok_ptr)
+      end
+
+      hello_w: Ptr[U16] = utf16("Hello")
+      stream_num: U32 = 0
+      t.assert_eq_i64(v.lp_vtbl.speak(v_ptr, hello_w, 0, &stream_num).to_i64, abi.hr_s_ok.to_i64, "Speak S_OK")
+      t.assert_eq_i64(stream_num.to_i64, 1, "stream_num == 1")
+      t.assert_eq_i64(v.lp_vtbl.wait_for_notify_event(v_ptr, 0).to_i64, abi.hr_s_ok.to_i64, "WaitForNotifyEvent S_OK")
+
+      st = SpVoiceStatus.zero()
+      t.assert_eq_i64(v.lp_vtbl.get_status(v_ptr, &st, nil).to_i64, abi.hr_s_ok.to_i64, "GetStatus S_OK")
+      t.assert_eq_i64(st.ul_current_stream.to_i64, 1, "status ul_current_stream == 1")
+      t.assert_eq_i64(st.dw_running_state.to_i64, abi.sprs_done.to_i64, "status SPRS_DONE")
+
+      t.assert_eq_i64(v.lp_vtbl.release(v_ptr).to_i64, 0, "SpVoice released to 0")
+    end
+  end
+  t.assert(sapi_state.can_unload_now(), "can_unload_now true after SpVoice lifecycle")
+end
+
+def test_c_abi_exports() -> Void
+  t.assert_eq_i64(root.tonic_sample_rate().to_i64, 22050, "tonic_sample_rate == 22050")
+  ver_z = root.tonic_version()
+  exp_v = "0.1.0-dev"
+  t.assert_eq_i64(crt.c_strcmp(ver_z, exp_v.cstr).to_i64, 0, "tonic_version == 0.1.0-dev")
+
+  samples: Ptr[I16]? = nil
+  count: Usize = 0
+  txt = "Hello Tonic"
+  t.assert_eq_i64(root.tonic_synthesize_pcm16(txt.cstr, 0, 100, &samples, &count).to_i64, 0, "tonic_synthesize_pcm16 ok")
+  t.assert(samples != nil and count > 2000, "tonic_synthesize_pcm16 returned > 2000 samples")
+  root.tonic_free_pcm16(samples, count)
+end

@@ -1,0 +1,351 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Klatt-style 22050 Hz formant synthesizer and RIFF WAV encoder.
+
+import "tonic/c_rt" as crt
+import "tonic/tts/phonemes" as ph
+
+const sample_rate: U32 = 22050
+const sample_rate_f32: F32 = 22050.0
+const pi_f32: F32 = 3.14159265358979323846
+
+@[nogc]
+def clamp_i32(v: I32, lo: I32, hi: I32) -> I32
+  if v < lo
+    return lo
+  end
+  if v > hi
+    return hi
+  end
+  v
+end
+
+@[nogc]
+def clamp_f32(v: F32, lo: F32, hi: F32) -> F32
+  if v < lo
+    return lo
+  end
+  if v > hi
+    return hi
+  end
+  v
+end
+
+@[repr(C)]
+struct SynthConfig
+  rate: I32
+  volume: U16
+  base_pitch_hz: F32
+  pitch_scale: F32
+
+  @[nogc]
+  def rate_multiplier() -> F32
+    clamped = clamp_i32(@rate, -10, 10).to_f32
+    crt.c_powf(1.10, clamped)
+  end
+
+  @[nogc]
+  def volume_gain() -> F32
+    clamped = clamp_i32(@volume.to_i32, 0, 100).to_f32
+    clamped / 100.0
+  end
+
+  @[nogc]
+  def effective_pitch_hz() -> F32
+    scaled = @base_pitch_hz * clamp_f32(@pitch_scale, 0.45, 2.5)
+    clamp_f32(scaled, 55.0, 420.0)
+  end
+end
+
+@[nogc]
+def default_synth_config() -> SynthConfig
+  SynthConfig.new(0, 100, 125.0, 1.0)
+end
+
+@[repr(C)]
+struct FormantResonator
+  b0: F32
+  a1: F32
+  a2: F32
+  z1: F32
+  z2: F32
+
+  @[nogc]
+  mut def set_coeffs(freq_hz: F32, bw_hz: F32, sr: F32) -> Void
+    f = clamp_f32(freq_hz, 80.0, sr * 0.45)
+    bw = clamp_f32(bw_hz, 30.0, 1200.0)
+    r = crt.c_expf(-pi_f32 * bw / sr)
+    theta = 2.0 * pi_f32 * f / sr
+    ca1 = -2.0 * r * crt.c_cosf(theta)
+    ca2 = r * r
+    self.b0 = 1.0 + ca1 + ca2
+    self.a1 = ca1
+    self.a2 = ca2
+  end
+
+  @[nogc]
+  mut def process(x: F32) -> F32
+    y = self.b0 * x - self.a1 * self.z1 - self.a2 * self.z2
+    self.z2 = self.z1
+    self.z1 = y
+    y
+  end
+end
+
+@[nogc]
+def resonator_init() -> FormantResonator
+  FormantResonator.new(1.0, 0.0, 0.0, 0.0, 0.0)
+end
+
+@[repr(C)]
+struct LfsrNoise
+  state: U32
+
+  @[nogc]
+  mut def next_sample() -> F32
+    lsb = self.state & 1
+    self.state >>= 1
+    if lsb != 0
+      self.state ^= 0xB4000001
+    end
+    signed_val = (self.state & 0xFFFF).to_i32 - 32768
+    signed_val.to_f32 / 32768.0
+  end
+end
+
+@[nogc]
+def lfsr_noise_init() -> LfsrNoise
+  LfsrNoise.new(0xACE1BEEF)
+end
+
+@[nogc]
+def cosf_approx(x: F32) -> F32
+  x2 = x * x
+  1.0 - x2 * (0.5 - x2 * (0.041666668 - x2 * 0.0013888889))
+end
+
+@[nogc]
+def glottal_pulse(phase: F32) -> F32
+  t_open: F32 = 0.46
+  t_close: F32 = 0.62
+  if phase < t_open
+    u = phase / t_open
+    return 0.5 * (1.0 - cosf_approx(pi_f32 * u))
+  end
+  if phase < t_close
+    u = (phase - t_open) / (t_close - t_open)
+    return cosf_approx(0.5 * pi_f32 * u)
+  end
+  0.0
+end
+
+@[repr(C)]
+struct PcmBuffer
+  ptr: Ptr[I16]?
+  len: Usize
+  cap: Usize
+
+  @[nogc]
+  mut def append_sample(s: I16) -> Bool
+    if self.len == self.cap
+      new_cap: Usize = 4096
+      if self.cap != 0
+        new_cap = self.cap * 2
+      end
+      old_v: Ptr[Void]? = nil
+      p_cur = self.ptr
+      if p_cur != nil
+        old_v = p_cur.as_ptr[Void]()
+      end
+      raw = crt.c_realloc(old_v, new_cap * sizeof[I16]())
+      if raw == nil
+        return false
+      end
+      self.ptr = raw.as_ptr[I16]()
+      self.cap = new_cap
+    end
+    p = self.ptr
+    if p == nil
+      return false
+    end
+    p[self.len] = s
+    self.len += 1
+    true
+  end
+
+  @[nogc]
+  mut def append_silence_ms(ms: U32) -> Bool
+    n = (ms.to_usize * sample_rate.to_usize) / 1000
+    i: Usize = 0
+    while i < n
+      if !self.append_sample(0)
+        return false
+      end
+      i += 1
+    end
+    true
+  end
+
+  @[nogc]
+  mut def release() -> Void
+    p = self.ptr
+    if p != nil
+      crt.c_free(p.as_ptr[Void]())
+      self.ptr = nil
+    end
+    self.len = 0
+    self.cap = 0
+  end
+end
+
+@[nogc]
+def pcm_buffer_init() -> PcmBuffer
+  PcmBuffer.new(nil, 0, 0)
+end
+
+@[nogc]
+def synthesize_phonemes_pcm16(phs: Ptr[Phoneme]?, ph_count: Usize, cfg: SynthConfig, out_buf: Ptr[PcmBuffer]) -> Bool
+  if phs == nil or ph_count == 0
+    return true
+  end
+
+  rate_mul = cfg.rate_multiplier()
+  gain = cfg.volume_gain()
+  f0_base = cfg.effective_pitch_hz()
+
+  r1 = resonator_init()
+  r2 = resonator_init()
+  r3 = resonator_init()
+  noise = lfsr_noise_init()
+  phase: F32 = 0.0
+
+  idx: Usize = 0
+  while idx < ph_count
+    cur = ph.get_formant_target(phs[idx])
+    nxt = cur
+    if idx + 1 < ph_count
+      nxt = ph.get_formant_target(phs[idx + 1])
+    end
+
+    dur_sec = (cur.duration_ms / 1000.0) / rate_mul
+    samples = clamp_i32((dur_sec * sample_rate_f32).to_i32, 64, 44100).to_usize
+    decl = 1.0 - 0.14 * (idx.to_f32 / ph_count.to_f32)
+
+    s: Usize = 0
+    while s < samples
+      alpha = s.to_f32 / samples.to_f32
+      f1 = cur.f1 + (nxt.f1 - cur.f1) * alpha * 0.35
+      f2 = cur.f2 + (nxt.f2 - cur.f2) * alpha * 0.35
+      f3 = cur.f3 + (nxt.f3 - cur.f3) * alpha * 0.35
+
+      if (s & 15) == 0
+        (&r1).set_coeffs(f1, cur.bw1, sample_rate_f32)
+        (&r2).set_coeffs(f2, cur.bw2, sample_rate_f32)
+        (&r3).set_coeffs(f3, cur.bw3, sample_rate_f32)
+      end
+
+      f0 = f0_base * decl
+      phase += f0 / sample_rate_f32
+      if phase >= 1.0
+        phase -= 1.0
+      end
+
+      voiced = (glottal_pulse(phase) - 0.35) * cur.voiced_amp
+      fric = (&noise).next_sample() * cur.noise_amp
+      exc = voiced + fric
+
+      sig = (&r3).process((&r2).process((&r1).process(exc)))
+      env_in: F32 = 1.0
+      if s < 64
+        env_in = s.to_f32 / 64.0
+      end
+      env_out: F32 = 1.0
+      rem = samples - s
+      if rem < 64
+        env_out = rem.to_f32 / 64.0
+      end
+      env = env_in
+      if env_out < env
+        env = env_out
+      end
+      sig = sig * env * gain * 0.55
+
+      pcm = clamp_i32((sig * 32767.0).to_i32, -32767, 32767)
+      if !out_buf.append_sample(pcm.to_i16)
+        return false
+      end
+      s += 1
+    end
+    idx += 1
+  end
+  true
+end
+
+@[nogc]
+def synthesize_text_pcm16(text_ptr: Ptr[U8]?, text_len: Usize, cfg: SynthConfig, out_buf: Ptr[PcmBuffer]) -> Bool
+  phs = StaticArray[Phoneme, 1024].zero()
+  n = ph.text_to_phonemes(text_ptr, text_len, &phs[0], 1024)
+  synthesize_phonemes_pcm16(&phs[0], n, cfg, out_buf)
+end
+
+@[nogc]
+def write_u32_le(buf: Ptr[U8], off: Usize, v: U32) -> Void
+  buf[off + 0] = (v & 0xFF).to_u8
+  buf[off + 1] = ((v >> 8) & 0xFF).to_u8
+  buf[off + 2] = ((v >> 16) & 0xFF).to_u8
+  buf[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def write_u16_le(buf: Ptr[U8], off: Usize, v: U16) -> Void
+  buf[off + 0] = (v & 0xFF).to_u8
+  buf[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+# Allocates and encodes a 44-byte RIFF PCM WAV buffer (out_len bytes). Caller frees via c_free.
+@[nogc]
+def encode_wav_alloc(samples: Ptr[I16]?, sample_count: Usize, sr: U32, out_len: Ptr[Usize]) -> Ptr[U8]?
+  data_bytes = (sample_count * 2).to_u32
+  riff_size = 36 + data_bytes
+  total_len = 44 + data_bytes.to_usize
+  out_len.* = total_len
+
+  raw = crt.c_malloc(total_len)
+  if raw == nil
+    out_len.* = 0
+    return nil
+  end
+  buf = raw.as_ptr[U8]()
+
+  buf[0] = 82
+  buf[1] = 73
+  buf[2] = 70
+  buf[3] = 70
+  write_u32_le(buf, 4, riff_size)
+  buf[8] = 87
+  buf[9] = 65
+  buf[10] = 86
+  buf[11] = 69
+  buf[12] = 102
+  buf[13] = 109
+  buf[14] = 116
+  buf[15] = 32
+  write_u32_le(buf, 16, 16)
+  write_u16_le(buf, 20, 1)
+  write_u16_le(buf, 22, 1)
+  write_u32_le(buf, 24, sr)
+  write_u32_le(buf, 28, sr * 2)
+  write_u16_le(buf, 32, 2)
+  write_u16_le(buf, 34, 16)
+  buf[36] = 100
+  buf[37] = 97
+  buf[38] = 116
+  buf[39] = 97
+  write_u32_le(buf, 40, data_bytes)
+
+  if data_bytes > 0 and samples != nil
+    _ = crt.c_memcpy(buf.offset(44).as_ptr[Void](), samples.as_ptr[Void](), data_bytes.to_usize)
+  end
+  buf
+end

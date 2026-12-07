@@ -5,7 +5,7 @@
 <h1 align="center">Tonic</h1>
 
 <p align="center">
-  <strong>From-scratch Apache-2.0 speech synthesis (TTS), finite-grammar MFCC/DTW ASR, and Windows SAPI 5 (<code>sapi.dll</code>) engine in D (<code>-betterC</code>) for <a href="https://github.com/buntatoes/pisco">Pisco</a> and <a href="https://github.com/buntatoes/vodka">Vodka</a>.</strong>
+  <strong>From-scratch Apache-2.0 speech synthesis (TTS), finite-grammar MFCC/DTW ASR, and Windows SAPI 5 (<code>sapi.dll</code>) engine in H for <a href="https://github.com/buntatoes/pisco">Pisco</a> and <a href="https://github.com/buntatoes/vodka">Vodka</a>.</strong>
 </p>
 
 <p align="center">
@@ -19,22 +19,22 @@
 
 ## Overview
 
-Written in `@nogc nothrow` **`-betterC` D** (zero GC, zero Phobos runtime dependencies in target binaries) and orchestrated via `build.zig` (`ldc2` + `zig cc`):
+**Tonic** is the speech synthesis and voice-recognition layer of the **[Pisco](https://github.com/buntatoes/pisco)** compatibility stack. Written in native **`--no-gc` H** (`src/tonic/*.hln`, zero GC runtime dependencies in target binaries) and orchestrated via `build.zig` (`hlc` + Zig linker):
 
 - **TTS (`src/tonic/tts/`):** English G2P, 22050 Hz Klatt 3-formant synthesizer, SSML/SAPI prosody tags, and RIFF WAV output.
 - **ASR (`src/tonic/asr/`):** 512-pt Radix-2 FFT, 26-band Mel / 13-dim MFCC, SRGS/SAPI XML & phrase-list parser, and Sakoe-Chiba banded DTW matcher.
-- **SAPI 5 (`src/tonic/sapi/`):** Multi-arch PE `sapi.dll` (`x86_64`, `i386`, `aarch64`) implementing `IClassFactory` (all 5 CLSIDs), `ISpVoice` (`winmm.dll` `waveOut*`), `ISpRecognizer` (`waveIn*` + VAD + `EmulateRecognition`), `ISpRecoContext`, `ISpRecoGrammar`, `ISpRecoResult`, `ISpObjectToken*`, and `ISpNotifySource`.
+- **SAPI 5 (`src/tonic/sapi/`):** Multi-arch PE `sapi.dll` (`x86_64`, `i386`, `aarch64`) implementing `IClassFactory`, `ISpVoice` (`winmm.dll` `waveOut*`), `ISpRecognizer` (`waveIn*` + VAD + `EmulateRecognition`), `ISpRecoContext`, `ISpRecoGrammar`, `ISpRecoResult`, `ISpObjectToken*`, and `ISpNotifySource`.
 - **Host & Routing:** Optional Linux `dlopen("libspeechd.so.2")` bridge (`TONIC_NO_HOST_SPEECH=1` to disable) and 3-tier `Game -> Engine -> Core` profiles (`src/tonic/engines/`, `src/tonic/games/`).
 
 ## Building & Testing
 
-Requires **Zig 0.17.1+** and **LDC2 (`ldc2`)**:
+Requires **H (`hlc`)** (auto-detected via `-Dhlc-bin`, `$HLC`, or `PATH`) and **Zig 0.17.1+**:
 
 ```bash
-# Unit tests (16 modules) + libtonic.so C-ABI parity
+# Unit tests + libtonic.so C-ABI parity
 zig build test --summary all
 
-# Release build (glibc 2.31, x86_64_v2, hidden ELF visibility, 3-arch PE sapi.dll)
+# Release build (glibc 2.31, x86-64-v2, hidden ELF visibility, multi-arch PE sapi.dll)
 zig build -Doptimize=ReleaseSafe -Dglibc-compat=true
 ```
 
@@ -45,6 +45,10 @@ Outputs under `zig-out/`: `bin/tonic`, `lib/libtonic.so`, and `lib/tonic/{x86_64
 ./zig-out/bin/tonic speak "Systems online." --wav out.wav
 ./zig-out/bin/tonic recognize out.wav --phrase "Systems online." --phrase "Stand down."
 ```
+
+## Releases & Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/buntatoes/tonic/releases) for version history and release notes.
 
 ## License & Non-Affiliation
 

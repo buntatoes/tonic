@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Optional runtime Linux host speech bridge probing libspeechd.so.2 via dlopen.
+
+import "tonic/c_rt" as crt
+
+@[repr(U8)]
+enum BackendKind
+  host_speechd = 0
+  builtin_formant = 1
+end
+
+@[repr(C)]
+struct BridgeStatus
+  backend: BackendKind
+  host_probe_disabled: Bool
+  speechd_library_found: Bool
+end
+
+@[cfg(os = "linux")]
+extern "C" def c_dlopen(filename: Ptr[U8], flags: I32) -> Ptr[Void]? = "dlopen"
+@[cfg(os = "linux")]
+extern "C" def c_dlsym(handle: Ptr[Void], symbol: Ptr[U8]) -> Ptr[Void]? = "dlsym"
+@[cfg(os = "linux")]
+extern "C" def c_dlclose(handle: Ptr[Void]) -> I32 = "dlclose"
+
+const rtld_lazy: I32 = 1
+
+@[repr(C)]
+struct HostBridge
+  handle: Ptr[Void]?
+  conn: Ptr[Void]?
+  probe_disabled: Bool
+
+  @[cfg(os = "linux")]
+  @[nogc]
+  mut def deinit() -> Void
+    h = self.handle
+    c = self.conn
+    if c != nil and h != nil
+      sym_name = "spd_close"
+      close_sym = c_dlsym(h, sym_name.cstr)
+      if close_sym != nil
+        close_fn = close_sym.as_fn[@[nogc] Fn(Ptr[Void]) -> Void]()
+        close_fn(c)
+      end
+      self.conn = nil
+    end
+    if h != nil
+      _ = c_dlclose(h)
+      self.handle = nil
+    end
+  end
+
+  @[cfg(not(os = "linux"))]
+  @[nogc]
+  mut def deinit() -> Void
+    self.conn = nil
+    self.handle = nil
+  end
+
+  @[nogc]
+  def status() -> BridgeStatus
+    kind = BackendKind.builtin_formant
+    if @conn != nil
+      kind = BackendKind.host_speechd
+    end
+    BridgeStatus.new(kind, @probe_disabled, @handle != nil)
+  end
+
+  @[cfg(os = "linux")]
+  @[nogc]
+  def try_speak(text_z: Ptr[U8]?) -> Bool
+    c = @conn
+    h = @handle
+    if c == nil or h == nil or text_z == nil
+      return false
+    end
+    sym_name = "spd_say"
+    say_sym = c_dlsym(h, sym_name.cstr)
+    if say_sym == nil
+      return false
+    end
+    say_fn = say_sym.as_fn[@[nogc] Fn(Ptr[Void], I32, Ptr[U8]) -> I32]()
+    say_fn(c, 2, text_z) >= 0
+  end
+
+  @[cfg(not(os = "linux"))]
+  @[nogc]
+  def try_speak(text_z: Ptr[U8]?) -> Bool
+    false
+  end
+end
+
+@[cfg(os = "linux")]
+@[nogc]
+def init_bridge() -> HostBridge
+  hb = HostBridge.new(nil, nil, false)
+  env_name = "TONIC_NO_HOST_SPEECH"
+  if crt.c_getenv(env_name.cstr) != nil
+    hb.probe_disabled = true
+    return hb
+  end
+  lib_name = "libspeechd.so.2"
+  h = c_dlopen(lib_name.cstr, rtld_lazy)
+  if h == nil
+    return hb
+  end
+  hb.handle = h
+  sym_name = "spd_open"
+  open_sym = c_dlsym(h, sym_name.cstr)
+  if open_sym != nil
+    open_fn = open_sym.as_fn[@[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8]?, I32) -> Ptr[Void]?]()
+    client_name = "tonic"
+    conn_name = "sapi"
+    hb.conn = open_fn(client_name.cstr, conn_name.cstr, nil, 0)
+  end
+  hb
+end
+
+@[cfg(not(os = "linux"))]
+@[nogc]
+def init_bridge() -> HostBridge
+  HostBridge.new(nil, nil, false)
+end

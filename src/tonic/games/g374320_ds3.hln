@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "tonic/games/types" as types
+
+const appid: String = "374320"
+const name: String = "DARK SOULS III"
+const exe: String = "DarkSoulsIII.exe"
+const engine: EngineKind = EngineKind.generic
+const status: GameStatus = GameStatus.playable
+
+const profile: GameProfile = GameProfile.new(
+  "374320",
+  "DARK SOULS III",
+  "DarkSoulsIII.exe",
+  EngineKind.generic,
+  GameStatus.playable,
+  PolicyOverrides.new(false, false, false, false)
+)

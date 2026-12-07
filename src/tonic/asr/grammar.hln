@@ -1,0 +1,258 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Finite-grammar acoustic template recognizer (MFCC + banded DTW) and WAV PCM reader.
+
+import "tonic/c_rt" as crt
+import "tonic/asr/mfcc" as mfcc
+import "tonic/asr/srgs" as srgs
+import "tonic/tts/synth" as synth
+
+const max_frames_per_template: Usize = 96
+const template_stride: Usize = 1248
+
+@[repr(C)]
+struct RecoMatch
+  matched: Bool
+  phrase_idx: Usize
+  confidence: F32
+end
+
+# Resamples 22050 Hz PCM to ~16000 Hz and extracts up to max_frames_per_template MFCC frames.
+@[nogc]
+def extract_frames_22k_or_16k(pcm: Ptr[I16]?, len: Usize, src_rate: U32, out_feats: Ptr[F32]?) -> Usize
+  if pcm == nil or len < 160 or out_feats == nil
+    return 0
+  end
+  hop_16k: Usize = 160
+  win_16k: Usize = 400
+
+  mono16k_v = crt.c_calloc(16000, sizeof[I16]())
+  if mono16k_v == nil
+    return 0
+  end
+  mono16k = mono16k_v.as_ptr[I16]()
+
+  len16: Usize = 0
+  if src_rate == 16000
+    len16 = len
+    if len16 > 16000
+      len16 = 16000
+    end
+    _ = crt.c_memcpy(mono16k.as_ptr[Void](), pcm.as_ptr[Void](), len16 * sizeof[I16]())
+  else
+    ratio = src_rate.to_f64 / 16000.0
+    est = (len.to_f64 / ratio).to_usize
+    len16 = est
+    if len16 > 16000
+      len16 = 16000
+    end
+    i: Usize = 0
+    while i < len16
+      src_idx = (i.to_f64 * ratio).to_usize
+      if src_idx < len
+        mono16k[i] = pcm[src_idx]
+      else
+        mono16k[i] = 0
+      end
+      i += 1
+    end
+  end
+
+  frames: Usize = 0
+  off: Usize = 0
+  while off + win_16k <= len16 and frames < max_frames_per_template
+    mfcc.compute_frame_mfcc(mono16k.offset(off.to_isize), win_16k, 16000.0, out_feats.offset((frames * mfcc.num_cepstral).to_isize))
+    frames += 1
+    off += hop_16k
+  end
+  crt.c_free(mono16k_v)
+  frames
+end
+
+@[repr(C)]
+struct GrammarRecognizer
+  grammar: ParsedGrammar
+  template_feats: Ptr[F32]?
+  template_frames: StaticArray[Usize, 64]
+
+  @[nogc]
+  mut def release() -> Void
+    tf = self.template_feats
+    if tf != nil
+      crt.c_free(tf.as_ptr[Void]())
+      self.template_feats = nil
+    end
+    i: Usize = 0
+    while i < srgs.max_grammar_phrases
+      self.template_frames[i] = 0
+      i += 1
+    end
+  end
+
+  @[nogc]
+  mut def build_templates() -> Bool
+    g = &self.grammar
+    if g.count == 0
+      return false
+    end
+    if self.template_feats == nil
+      raw = crt.c_calloc(srgs.max_grammar_phrases * template_stride, sizeof[F32]())
+      if raw == nil
+        return false
+      end
+      self.template_feats = raw.as_ptr[F32]()
+    end
+    feats = self.template_feats
+    if feats == nil
+      return false
+    end
+
+    i: Usize = 0
+    while i < g.count
+      pcm = synth.pcm_buffer_init()
+      cfg = synth.default_synth_config()
+      ph_p = &g.phrases[i]
+      ok = synth.synthesize_text_pcm16(&ph_p.text[0], ph_p.len, cfg, &pcm)
+      if !ok
+        (&pcm).release()
+        return false
+      end
+      slot = feats.offset((i * template_stride).to_isize)
+      self.template_frames[i] = extract_frames_22k_or_16k(pcm.ptr, pcm.len, synth.sample_rate, slot)
+      (&pcm).release()
+      i += 1
+    end
+    g.count > 0
+  end
+
+  @[nogc]
+  mut def recognize_pcm16(pcm: Ptr[I16]?, len: Usize, sr: U32, min_confidence: F32) -> RecoMatch
+    res = RecoMatch.new(false, 0, 0.0)
+    g = &self.grammar
+    feats = self.template_feats
+    if g.count == 0 or pcm == nil or len < 160 or feats == nil
+      return res
+    end
+
+    query_v = crt.c_calloc(template_stride, sizeof[F32]())
+    if query_v == nil
+      return res
+    end
+    query_feats = query_v.as_ptr[F32]()
+    q_frames = extract_frames_22k_or_16k(pcm, len, sr, query_feats)
+    if q_frames == 0
+      crt.c_free(query_v)
+      return res
+    end
+
+    best_dist: F32 = 1000000000.0
+    best_idx: Usize = 0
+    i: Usize = 0
+    while i < g.count
+      nf = self.template_frames[i]
+      if nf > 0
+        slot = feats.offset((i * template_stride).to_isize)
+        d = mfcc.banded_dtw_distance(query_feats, q_frames, slot, nf, mfcc.num_cepstral, 16)
+        if d < best_dist
+          best_dist = d
+          best_idx = i
+        end
+      end
+      i += 1
+    end
+    crt.c_free(query_v)
+
+    conf = crt.c_expf(-best_dist * 0.06)
+    if conf > 1.0
+      conf = 1.0
+    elsif conf < 0.0
+      conf = 0.0
+    end
+    res.phrase_idx = best_idx
+    res.confidence = conf
+    res.matched = (conf >= min_confidence)
+    res
+  end
+end
+
+# Reads an uncompressed 16-bit mono/stereo PCM RIFF WAV file into a newly allocated buffer.
+@[cfg(not(os = "windows"))]
+@[nogc]
+def read_wav_pcm16_alloc(path_z: Ptr[U8]?, out_count: Ptr[Usize], out_sample_rate: Ptr[U32]) -> Ptr[I16]?
+  out_count.* = 0
+  out_sample_rate.* = 16000
+  if path_z == nil
+    return nil
+  end
+
+  mode = "rb"
+  f = crt.c_fopen(path_z, mode.cstr)
+  if f == nil
+    return nil
+  end
+
+  hdr = StaticArray[U8, 44].zero()
+  if crt.c_fread((&hdr[0]).as_ptr[Void](), 1, 44, f) != 44
+    _ = crt.c_fclose(f)
+    return nil
+  end
+  if hdr[0] != 82 or hdr[1] != 73 or hdr[2] != 70 or hdr[3] != 70
+    _ = crt.c_fclose(f)
+    return nil
+  end
+  if hdr[8] != 87 or hdr[9] != 65 or hdr[10] != 86 or hdr[11] != 69
+    _ = crt.c_fclose(f)
+    return nil
+  end
+
+  channels: U16 = (hdr[22].to_u16 | (hdr[23].to_u16 << 8))
+  sr: U32 = (hdr[24].to_u32 | (hdr[25].to_u32 << 8) | (hdr[26].to_u32 << 16) | (hdr[27].to_u32 << 24))
+  bps: U16 = (hdr[34].to_u16 | (hdr[35].to_u16 << 8))
+  data_bytes: U32 = (hdr[40].to_u32 | (hdr[41].to_u32 << 8) | (hdr[42].to_u32 << 16) | (hdr[43].to_u32 << 24))
+  if bps != 16 or channels == 0 or data_bytes == 0 or data_bytes > 33554432
+    _ = crt.c_fclose(f)
+    return nil
+  end
+
+  raw_v = crt.c_malloc(data_bytes.to_usize)
+  if raw_v == nil
+    _ = crt.c_fclose(f)
+    return nil
+  end
+  got = crt.c_fread(raw_v, 1, data_bytes.to_usize, f)
+  _ = crt.c_fclose(f)
+  if got < 2
+    crt.c_free(raw_v)
+    return nil
+  end
+
+  raw = raw_v.as_ptr[I16]()
+  if sr > 0
+    out_sample_rate.* = sr
+  else
+    out_sample_rate.* = 16000
+  end
+
+  total_frames = got / (2 * channels.to_usize)
+  if channels == 1
+    out_count.* = total_frames
+    return raw
+  end
+
+  mono_v = crt.c_malloc(total_frames * sizeof[I16]())
+  if mono_v == nil
+    crt.c_free(raw_v)
+    return nil
+  end
+  mono = mono_v.as_ptr[I16]()
+  i: Usize = 0
+  ch_u = channels.to_usize
+  while i < total_frames
+    mono[i] = raw[i * ch_u]
+    i += 1
+  end
+  crt.c_free(raw_v)
+  out_count.* = total_frames
+  mono
+end

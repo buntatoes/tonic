@@ -1,0 +1,935 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Dynamic Win32/WinMM/OLE32/User32 bridge on Windows PE with POSIX host fallbacks.
+
+import "std/sync" as sync
+import "tonic/c_rt" as crt
+import "tonic/com/abi" as abi
+
+const wave_mapper: U32 = 0xFFFFFFFF
+const callback_event: U32 = 0x00050000
+const whdr_done: U32 = 0x00000001
+const mmsyserr_noerror: U32 = 0
+const wait_object_0: U32 = 0x00000000
+const wave_out_sample_rate: U32 = 22050
+const wave_in_sample_rate: U32 = 16000
+const wave_in_buf_count: Usize = 2
+const wave_in_chunk_samples: Usize = 1600
+
+@[repr(C)]
+struct WaveHdr
+  lp_data: Ptr[U8]?
+  dw_buffer_length: U32
+  dw_bytes_recorded: U32
+  dw_user: Usize
+  dw_flags: U32
+  dw_loops: U32
+  lp_next: Ptr[WaveHdr]?
+  reserved: Usize
+end
+
+@[cfg(os = "windows")]
+extern "winapi" def win_load_library_a(name: Ptr[U8]) -> Ptr[Void]? = "LoadLibraryA"
+@[cfg(os = "windows")]
+extern "winapi" def win_get_proc_address(mod_h: Ptr[Void], name: Ptr[U8]) -> Ptr[Void]? = "GetProcAddress"
+@[cfg(os = "windows")]
+extern "winapi" def win_create_event_w(attr: Ptr[Void]?, manual: I32, initial: I32, name: Ptr[U16]?) -> Ptr[Void]? = "CreateEventW"
+@[cfg(os = "windows")]
+extern "winapi" def win_set_event(ev: Ptr[Void]) -> I32 = "SetEvent"
+@[cfg(os = "windows")]
+extern "winapi" def win_reset_event(ev: Ptr[Void]) -> I32 = "ResetEvent"
+@[cfg(os = "windows")]
+extern "winapi" def win_wait_single(h: Ptr[Void], ms: U32) -> U32 = "WaitForSingleObject"
+@[cfg(os = "windows")]
+extern "winapi" def win_close_handle(h: Ptr[Void]) -> I32 = "CloseHandle"
+@[cfg(os = "windows")]
+extern "winapi" def win_create_thread(attr: Ptr[Void]?, stack_sz: Usize, start_fn: Ptr[Void], param: Ptr[Void]?, flags: U32, tid: Ptr[U32]?) -> Ptr[Void]? = "CreateThread"
+@[cfg(os = "windows")]
+extern "winapi" def win_sleep(ms: U32) -> Void = "Sleep"
+@[cfg(os = "windows")]
+extern "winapi" def win_create_file_w(path: Ptr[U16], access: U32, share: U32, sec: Ptr[Void]?, disp: U32, flags: U32, tmpl: Ptr[Void]?) -> Ptr[Void]? = "CreateFileW"
+@[cfg(os = "windows")]
+extern "winapi" def win_read_file(h: Ptr[Void], buf: Ptr[Void], to_read: U32, read_out: Ptr[U32], ov: Ptr[Void]?) -> I32 = "ReadFile"
+
+@[cfg(os = "windows")]
+g_co_alloc: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_co_free: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_post_msg: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_wo_open: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_wo_prep: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_wo_write: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_wo_unprep: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_wo_pause: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_wo_restart: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_wo_reset: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_wo_close: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_wi_open: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_wi_prep: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_wi_add_buf: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_wi_unprep: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_wi_start: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_wi_stop: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_wi_reset: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_wi_close: Ptr[Void]? = nil
+@[cfg(os = "windows")]
+g_win_loaded: AtomicU32 = AtomicU32.zero()
+
+@[cfg(os = "windows")]
+@[nogc]
+def ensure_win_apis() -> Void
+  if (&g_win_loaded).load() == 2
+    return
+  end
+  if (&g_win_loaded).cas(0, 1)
+    s_ole = "ole32.dll"
+    ole = win_load_library_a(s_ole.cstr)
+    if ole != nil
+      s_ca = "CoTaskMemAlloc"
+      s_cf = "CoTaskMemFree"
+      g_co_alloc = win_get_proc_address(ole, s_ca.cstr)
+      g_co_free = win_get_proc_address(ole, s_cf.cstr)
+    end
+    s_u32 = "user32.dll"
+    u32 = win_load_library_a(s_u32.cstr)
+    if u32 != nil
+      s_pm = "PostMessageW"
+      g_post_msg = win_get_proc_address(u32, s_pm.cstr)
+    end
+    s_wm = "winmm.dll"
+    wm = win_load_library_a(s_wm.cstr)
+    if wm != nil
+      s1 = "waveOutOpen"
+      s2 = "waveOutPrepareHeader"
+      s3 = "waveOutWrite"
+      s4 = "waveOutUnprepareHeader"
+      s5 = "waveOutPause"
+      s6 = "waveOutRestart"
+      s7 = "waveOutReset"
+      s8 = "waveOutClose"
+      s9 = "waveInOpen"
+      s10 = "waveInPrepareHeader"
+      s11 = "waveInAddBuffer"
+      s12 = "waveInUnprepareHeader"
+      s13 = "waveInStart"
+      s14 = "waveInStop"
+      s15 = "waveInReset"
+      s16 = "waveInClose"
+      g_wo_open = win_get_proc_address(wm, s1.cstr)
+      g_wo_prep = win_get_proc_address(wm, s2.cstr)
+      g_wo_write = win_get_proc_address(wm, s3.cstr)
+      g_wo_unprep = win_get_proc_address(wm, s4.cstr)
+      g_wo_pause = win_get_proc_address(wm, s5.cstr)
+      g_wo_restart = win_get_proc_address(wm, s6.cstr)
+      g_wo_reset = win_get_proc_address(wm, s7.cstr)
+      g_wo_close = win_get_proc_address(wm, s8.cstr)
+      g_wi_open = win_get_proc_address(wm, s9.cstr)
+      g_wi_prep = win_get_proc_address(wm, s10.cstr)
+      g_wi_add_buf = win_get_proc_address(wm, s11.cstr)
+      g_wi_unprep = win_get_proc_address(wm, s12.cstr)
+      g_wi_start = win_get_proc_address(wm, s13.cstr)
+      g_wi_stop = win_get_proc_address(wm, s14.cstr)
+      g_wi_reset = win_get_proc_address(wm, s15.cstr)
+      g_wi_close = win_get_proc_address(wm, s16.cstr)
+    end
+    (&g_win_loaded).store(2)
+  else
+    while (&g_win_loaded).load() != 2
+      sync.cpu_pause()
+    end
+  end
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def sleep_ms(ms: U32) -> Void
+  win_sleep(ms)
+end
+
+@[cfg(not(os = "windows"))]
+@[nogc]
+def sleep_ms(ms: U32) -> Void
+  _ = ms
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def post_window_message(hwnd: Ptr[Void]?, msg: U32, wparam: Usize, lparam: Isize) -> Bool
+  if hwnd == nil
+    return false
+  end
+  ensure_win_apis()
+  pm = g_post_msg
+  if pm == nil
+    return false
+  end
+  pm_fn = pm.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Usize, Isize) -> I32]()
+  pm_fn(hwnd, msg, wparam, lparam) != abi.dll_false
+end
+
+@[cfg(not(os = "windows"))]
+@[nogc]
+def post_window_message(hwnd: Ptr[Void]?, msg: U32, wparam: Usize, lparam: Isize) -> Bool
+  _ = msg
+  _ = wparam
+  _ = lparam
+  hwnd != nil
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def spawn_thread(entry_fn: Ptr[Void], arg: Ptr[Void]?) -> Bool
+  h = win_create_thread(nil, 0, entry_fn, arg, 0, nil)
+  if h == nil
+    return false
+  end
+  _ = win_close_handle(h)
+  true
+end
+
+@[cfg(not(os = "windows"))]
+@[nogc]
+def spawn_thread(entry_fn: Ptr[Void], arg: Ptr[Void]?) -> Bool
+  _ = entry_fn
+  _ = arg
+  false
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def co_task_mem_alloc(byte_len: Usize) -> Ptr[Void]?
+  n = byte_len
+  if n == 0
+    n = 1
+  end
+  ensure_win_apis()
+  ca = g_co_alloc
+  if ca != nil
+    ca_fn = ca.as_fn[@[nogc] @[callconv("winapi")] Fn(Usize) -> Ptr[Void]?]()
+    return ca_fn(n)
+  end
+  crt.c_malloc(n)
+end
+
+@[cfg(not(os = "windows"))]
+@[nogc]
+def co_task_mem_alloc(byte_len: Usize) -> Ptr[Void]?
+  n = byte_len
+  if n == 0
+    n = 1
+  end
+  crt.c_malloc(n)
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def co_task_mem_free(ptr: Ptr[Void]?) -> Void
+  if ptr == nil
+    return
+  end
+  ensure_win_apis()
+  cf = g_co_free
+  if cf != nil
+    cf_fn = cf.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> Void]()
+    cf_fn(ptr)
+    return
+  end
+  crt.c_free(ptr)
+end
+
+@[cfg(not(os = "windows"))]
+@[nogc]
+def co_task_mem_free(ptr: Ptr[Void]?) -> Void
+  if ptr != nil
+    crt.c_free(ptr)
+  end
+end
+
+@[nogc]
+def co_task_mem_alloc_utf16z(text_ptr: Ptr[U8]?, text_len: Usize) -> Ptr[U16]?
+  bytes = (text_len + 1) * sizeof[U16]()
+  raw = co_task_mem_alloc(bytes)
+  if raw == nil
+    return nil
+  end
+  out_p = raw.as_ptr[U16]()
+  i: Usize = 0
+  if text_ptr != nil
+    while i < text_len
+      out_p[i] = text_ptr[i].to_u16
+      i += 1
+    end
+  end
+  out_p[text_len] = 0
+  out_p
+end
+
+@[nogc]
+def utf16z_to_utf8_buf(pwcs: Ptr[U16]?, out_buf: Ptr[U8]?, out_cap: Usize) -> Usize
+  if pwcs == nil or out_buf == nil or out_cap == 0
+    return 0
+  end
+  n: Usize = 0
+  while pwcs[n] != 0 and n + 1 < out_cap
+    ch = pwcs[n]
+    if ch < 128
+      out_buf[n] = ch.to_u8
+    else
+      out_buf[n] = 63
+    end
+    n += 1
+  end
+  out_buf[n] = 0
+  n
+end
+
+@[cfg(os = "windows")]
+@[nogc]
+def read_file_utf16_alloc(path_w: Ptr[U16]?, max_bytes: Usize, out_len: Ptr[Usize]) -> Ptr[U8]?
+  out_len.* = 0
+  if path_w == nil or max_bytes == 0
+    return nil
+  end
+  h = win_create_file_w(path_w, 0x80000000, 1, nil, 3, 0x80, nil)
+  if h == nil
+    return nil
+  end
+  if h.to_usize == (-1).to_isize.to_usize
+    return nil
+  end
+  raw = crt.c_malloc(max_bytes)
+  if raw == nil
+    _ = win_close_handle(h)
+    return nil
+  end
+  buf = raw.as_ptr[U8]()
+  total: Usize = 0
+  while total < max_bytes
+    rem = max_bytes - total
+    chunk: U32 = 4096
+    if rem < 4096
+      chunk = rem.to_u32
+    end
+    got: U32 = 0
+    ok = win_read_file(h, buf.offset(total.to_isize).as_ptr[Void](), chunk, &got, nil)
+    if ok == abi.dll_false or got == 0
+      break
+    end
+    total += got.to_usize
+  end
+  _ = win_close_handle(h)
+  out_len.* = total
+  buf
+end
+
+@[cfg(not(os = "windows"))]
+@[nogc]
+def read_file_utf16_alloc(path_w: Ptr[U16]?, max_bytes: Usize, out_len: Ptr[Usize]) -> Ptr[U8]?
+  out_len.* = 0
+  if path_w == nil or max_bytes == 0
+    return nil
+  end
+  path_buf = StaticArray[U8, 512].zero()
+  _ = utf16z_to_utf8_buf(path_w, &path_buf[0], 512)
+  mode = "rb"
+  f = crt.c_fopen(&path_buf[0], mode.cstr)
+  if f == nil
+    return nil
+  end
+  raw = crt.c_malloc(max_bytes)
+  if raw == nil
+    _ = crt.c_fclose(f)
+    return nil
+  end
+  out_len.* = crt.c_fread(raw, 1, max_bytes, f)
+  _ = crt.c_fclose(f)
+  raw.as_ptr[U8]()
+end
+
+@[repr(C)]
+struct WinEvent
+  handle_raw: Ptr[Void]?
+  signaled: AtomicU32
+  manual_reset: U32
+  initialized: U32
+
+  @[cfg(os = "windows")]
+  @[nogc]
+  mut def init_event(manual: Bool, initial_state: Bool) -> Bool
+    self.deinit()
+    if manual
+      self.manual_reset = 1
+    else
+      self.manual_reset = 0
+    end
+    m_flag = abi.dll_false
+    if manual
+      m_flag = abi.dll_true
+    end
+    i_flag = abi.dll_false
+    if initial_state
+      i_flag = abi.dll_true
+    end
+    h = win_create_event_w(nil, m_flag, i_flag, nil)
+    if h == nil
+      return false
+    end
+    self.handle_raw = h
+    self.initialized = 1
+    true
+  end
+
+  @[cfg(not(os = "windows"))]
+  @[nogc]
+  mut def init_event(manual: Bool, initial_state: Bool) -> Bool
+    self.deinit()
+    if manual
+      self.manual_reset = 1
+    else
+      self.manual_reset = 0
+    end
+    if initial_state
+      (&self.signaled).store(1)
+    else
+      (&self.signaled).store(0)
+    end
+    self.initialized = 1
+    true
+  end
+
+  @[cfg(os = "windows")]
+  @[nogc]
+  mut def deinit() -> Void
+    if self.initialized == 0
+      return
+    end
+    h = self.handle_raw
+    if h != nil
+      _ = win_close_handle(h)
+      self.handle_raw = nil
+    end
+    (&self.signaled).store(0)
+    self.initialized = 0
+  end
+
+  @[cfg(not(os = "windows"))]
+  @[nogc]
+  mut def deinit() -> Void
+    if self.initialized == 0
+      return
+    end
+    (&self.signaled).store(0)
+    self.initialized = 0
+  end
+
+  @[cfg(os = "windows")]
+  @[nogc]
+  mut def set() -> Void
+    if self.initialized == 0
+      return
+    end
+    h = self.handle_raw
+    if h != nil
+      _ = win_set_event(h)
+    end
+  end
+
+  @[cfg(not(os = "windows"))]
+  @[nogc]
+  mut def set() -> Void
+    if self.initialized == 0
+      return
+    end
+    (&self.signaled).store(1)
+  end
+
+  @[cfg(os = "windows")]
+  @[nogc]
+  mut def reset() -> Void
+    if self.initialized == 0
+      return
+    end
+    h = self.handle_raw
+    if h != nil
+      _ = win_reset_event(h)
+    end
+  end
+
+  @[cfg(not(os = "windows"))]
+  @[nogc]
+  mut def reset() -> Void
+    if self.initialized == 0
+      return
+    end
+    (&self.signaled).store(0)
+  end
+
+  @[cfg(os = "windows")]
+  @[nogc]
+  mut def wait(timeout_ms: U32) -> Bool
+    if self.initialized == 0
+      return true
+    end
+    h = self.handle_raw
+    if h == nil
+      return true
+    end
+    win_wait_single(h, timeout_ms) == wait_object_0
+  end
+
+  @[cfg(not(os = "windows"))]
+  @[nogc]
+  mut def wait(timeout_ms: U32) -> Bool
+    _ = timeout_ms
+    if self.initialized == 0
+      return true
+    end
+    if self.manual_reset != 0
+      return (&self.signaled).load() != 0
+    end
+    (&self.signaled).cas(1, 0)
+  end
+
+  @[nogc]
+  def handle() -> Ptr[Void]?
+    @handle_raw
+  end
+end
+
+@[repr(C)]
+struct WaveOutPlayer
+  hwo: Ptr[Void]?
+  done_ev: WinEvent
+  lock: SpinLock
+  is_open: U32
+  buffers_played: U32
+  samples_played: Usize
+
+  @[cfg(os = "windows")]
+  @[nogc]
+  mut def open_if_needed() -> Bool
+    if self.is_open != 0
+      return true
+    end
+    ensure_win_apis()
+    wo_open_p = g_wo_open
+    if wo_open_p == nil
+      return false
+    end
+    ev_p = &self.done_ev
+    if !ev_p.init_event(false, false)
+      return false
+    end
+
+    wf = WaveFormatEx.new(1, 1, wave_out_sample_rate, wave_out_sample_rate * 2, 2, 16, 0)
+    handle_out: Ptr[Void]? = nil
+    cb_ev: Usize = 0
+    ev_h = ev_p.handle()
+    if ev_h != nil
+      cb_ev = ev_h.to_usize
+    end
+    wo_open = wo_open_p.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Ptr[Void]?], U32, Ptr[WaveFormatEx], Usize, Usize, U32) -> U32]()
+    if wo_open(&handle_out, wave_mapper, &wf, cb_ev, 0, callback_event) != mmsyserr_noerror or handle_out == nil
+      ev_p.deinit()
+      return false
+    end
+    self.hwo = handle_out
+    self.is_open = 1
+    true
+  end
+
+  @[cfg(not(os = "windows"))]
+  @[nogc]
+  mut def open_if_needed() -> Bool
+    self.is_open = 1
+    true
+  end
+
+  @[cfg(os = "windows")]
+  @[nogc]
+  mut def play_pcm16(pcm: Ptr[I16]?, len: Usize, cancel_flag: Ptr[AtomicU32]?, paused_count: Ptr[AtomicU32]?) -> Bool
+    if pcm == nil or len == 0
+      return true
+    end
+    lk = &self.lock
+    lk.lock()
+
+    if !self.open_if_needed()
+      lk.unlock()
+      return false
+    end
+    prep_p = g_wo_prep
+    write_p = g_wo_write
+    unprep_p = g_wo_unprep
+    hwo = self.hwo
+    if prep_p == nil or write_p == nil or unprep_p == nil or hwo == nil
+      lk.unlock()
+      return false
+    end
+
+    wo_prep = prep_p.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[WaveHdr], U32) -> U32]()
+    wo_write = write_p.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[WaveHdr], U32) -> U32]()
+    wo_unprep = unprep_p.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[WaveHdr], U32) -> U32]()
+    ev_p = &self.done_ev
+
+    chunk_samples: Usize = (wave_out_sample_rate / 10).to_usize
+    offset: Usize = 0
+    while offset < len
+      if cancel_flag != nil and cancel_flag.load() != 0
+        rst_p = g_wo_reset
+        if rst_p != nil
+          rst_fn = rst_p.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32]()
+          _ = rst_fn(hwo)
+        end
+        lk.unlock()
+        return false
+      end
+      if paused_count != nil
+        while paused_count.load() != 0
+          if cancel_flag != nil and cancel_flag.load() != 0
+            lk.unlock()
+            return false
+          end
+          sleep_ms(15)
+        end
+      end
+
+      count = len - offset
+      if count > chunk_samples
+        count = chunk_samples
+      end
+      hdr = WaveHdr.zero()
+      hdr.lp_data = pcm.offset(offset.to_isize).as_ptr[U8]()
+      hdr.dw_buffer_length = (count * 2).to_u32
+      hdr_sz = sizeof[WaveHdr]().to_u32
+
+      if wo_prep(hwo, &hdr, hdr_sz) != mmsyserr_noerror
+        lk.unlock()
+        return false
+      end
+      ev_p.reset()
+      if wo_write(hwo, &hdr, hdr_sz) != mmsyserr_noerror
+        _ = wo_unprep(hwo, &hdr, hdr_sz)
+        lk.unlock()
+        return false
+      end
+
+      iters: U32 = 0
+      while (hdr.dw_flags & whdr_done) == 0 and iters < 200
+        if cancel_flag != nil and cancel_flag.load() != 0
+          rst_p2 = g_wo_reset
+          if rst_p2 != nil
+            rst_fn2 = rst_p2.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32]()
+            _ = rst_fn2(hwo)
+          end
+          break
+        end
+        _ = ev_p.wait(25)
+        iters += 1
+      end
+
+      _ = wo_unprep(hwo, &hdr, hdr_sz)
+      offset += count
+      self.samples_played += count
+    end
+    self.buffers_played += 1
+    lk.unlock()
+    true
+  end
+
+  @[cfg(not(os = "windows"))]
+  @[nogc]
+  mut def play_pcm16(pcm: Ptr[I16]?, len: Usize, cancel_flag: Ptr[AtomicU32]?, paused_count: Ptr[AtomicU32]?) -> Bool
+    _ = paused_count
+    if pcm == nil or len == 0
+      return true
+    end
+    lk = &self.lock
+    lk.lock()
+    if !self.open_if_needed()
+      lk.unlock()
+      return false
+    end
+    if cancel_flag != nil and cancel_flag.load() != 0
+      lk.unlock()
+      return false
+    end
+    self.buffers_played += 1
+    self.samples_played += len
+    lk.unlock()
+    true
+  end
+
+  @[cfg(os = "windows")]
+  @[nogc]
+  mut def pause() -> Void
+    hwo = self.hwo
+    p_fn = g_wo_pause
+    if self.is_open != 0 and hwo != nil and p_fn != nil
+      f = p_fn.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32]()
+      _ = f(hwo)
+    end
+  end
+
+  @[cfg(not(os = "windows"))]
+  @[nogc]
+  mut def pause() -> Void
+  end
+
+  @[cfg(os = "windows")]
+  @[nogc]
+  mut def resume_playback() -> Void
+    hwo = self.hwo
+    r_fn = g_wo_restart
+    if self.is_open != 0 and hwo != nil and r_fn != nil
+      f = r_fn.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32]()
+      _ = f(hwo)
+    end
+  end
+
+  @[cfg(not(os = "windows"))]
+  @[nogc]
+  mut def resume_playback() -> Void
+  end
+
+  @[cfg(os = "windows")]
+  @[nogc]
+  mut def purge() -> Void
+    hwo = self.hwo
+    r_fn = g_wo_reset
+    if self.is_open != 0 and hwo != nil and r_fn != nil
+      f = r_fn.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32]()
+      _ = f(hwo)
+    end
+  end
+
+  @[cfg(not(os = "windows"))]
+  @[nogc]
+  mut def purge() -> Void
+  end
+
+  @[cfg(os = "windows")]
+  @[nogc]
+  mut def close() -> Void
+    lk = &self.lock
+    lk.lock()
+    hwo = self.hwo
+    if self.is_open != 0 and hwo != nil
+      rst_p = g_wo_reset
+      if rst_p != nil
+        f1 = rst_p.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32]()
+        _ = f1(hwo)
+      end
+      cls_p = g_wo_close
+      if cls_p != nil
+        f2 = cls_p.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32]()
+        _ = f2(hwo)
+      end
+      self.hwo = nil
+    end
+    (&self.done_ev).deinit()
+    self.is_open = 0
+    lk.unlock()
+  end
+
+  @[cfg(not(os = "windows"))]
+  @[nogc]
+  mut def close() -> Void
+    lk = &self.lock
+    lk.lock()
+    (&self.done_ev).deinit()
+    self.is_open = 0
+    lk.unlock()
+  end
+end
+
+# 16 kHz mono PCM microphone capture wrapper via winmm.dll waveIn* on Windows PE.
+@[repr(C)]
+struct WaveInCapture
+  hwi: Ptr[Void]?
+  data_ev: WinEvent
+  hdrs: StaticArray[WaveHdr, 2]
+  bufs: StaticArray[I16, 3200]
+  is_open: U32
+  is_running: U32
+
+  @[cfg(os = "windows")]
+  @[nogc]
+  mut def start() -> Bool
+    if self.is_running != 0
+      return true
+    end
+    ensure_win_apis()
+    open_p = g_wi_open
+    prep_p = g_wi_prep
+    add_p = g_wi_add_buf
+    start_p = g_wi_start
+    if open_p == nil or prep_p == nil or add_p == nil or start_p == nil
+      return false
+    end
+    ev_p = &self.data_ev
+    if !ev_p.init_event(false, false)
+      return false
+    end
+
+    wf = WaveFormatEx.new(1, 1, wave_in_sample_rate, wave_in_sample_rate * 2, 2, 16, 0)
+    handle_out: Ptr[Void]? = nil
+    cb_ev: Usize = 0
+    ev_h = ev_p.handle()
+    if ev_h != nil
+      cb_ev = ev_h.to_usize
+    end
+    wi_open = open_p.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Ptr[Void]?], U32, Ptr[WaveFormatEx], Usize, Usize, U32) -> U32]()
+    if wi_open(&handle_out, wave_mapper, &wf, cb_ev, 0, callback_event) != mmsyserr_noerror or handle_out == nil
+      ev_p.deinit()
+      return false
+    end
+    self.hwi = handle_out
+    self.is_open = 1
+
+    wi_prep = prep_p.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[WaveHdr], U32) -> U32]()
+    wi_add = add_p.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[WaveHdr], U32) -> U32]()
+    hdr_sz = sizeof[WaveHdr]().to_u32
+    buf_base = &self.bufs[0]
+
+    i: Usize = 0
+    while i < wave_in_buf_count
+      hp = &self.hdrs[i]
+      hp.* = WaveHdr.zero()
+      hp.lp_data = buf_base.offset((i * wave_in_chunk_samples).to_isize).as_ptr[U8]()
+      hp.dw_buffer_length = (wave_in_chunk_samples * sizeof[I16]()).to_u32
+      if wi_prep(handle_out, hp, hdr_sz) != mmsyserr_noerror or wi_add(handle_out, hp, hdr_sz) != mmsyserr_noerror
+        self.stop()
+        return false
+      end
+      i += 1
+    end
+
+    wi_start = start_p.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32]()
+    if wi_start(handle_out) != mmsyserr_noerror
+      self.stop()
+      return false
+    end
+    self.is_running = 1
+    true
+  end
+
+  @[cfg(not(os = "windows"))]
+  @[nogc]
+  mut def start() -> Bool
+    self.is_open = 1
+    self.is_running = 1
+    true
+  end
+
+  @[cfg(os = "windows")]
+  @[nogc]
+  mut def read_chunk(out_buf: Ptr[I16]?, max_samples: Usize, timeout_ms: U32) -> Usize
+    if self.is_running == 0 or out_buf == nil or max_samples == 0
+      return 0
+    end
+    hwi = self.hwi
+    add_p = g_wi_add_buf
+    if hwi == nil or add_p == nil
+      return 0
+    end
+    _ = (&self.data_ev).wait(timeout_ms)
+    wi_add = add_p.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[WaveHdr], U32) -> U32]()
+    hdr_sz = sizeof[WaveHdr]().to_u32
+    buf_base = &self.bufs[0]
+
+    i: Usize = 0
+    while i < wave_in_buf_count
+      hp = &self.hdrs[i]
+      if (hp.dw_flags & whdr_done) != 0
+        got_samples = hp.dw_bytes_recorded.to_usize / sizeof[I16]()
+        copy_count = got_samples
+        if copy_count > max_samples
+          copy_count = max_samples
+        end
+        if copy_count > 0
+          src = buf_base.offset((i * wave_in_chunk_samples).to_isize)
+          _ = crt.c_memcpy(out_buf.as_ptr[Void](), src.as_ptr[Void](), copy_count * sizeof[I16]())
+        end
+        hp.dw_bytes_recorded = 0
+        hp.dw_flags = hp.dw_flags & (0xFFFFFFFF ^ whdr_done)
+        _ = wi_add(hwi, hp, hdr_sz)
+        return copy_count
+      end
+      i += 1
+    end
+    0
+  end
+
+  @[cfg(not(os = "windows"))]
+  @[nogc]
+  mut def read_chunk(out_buf: Ptr[I16]?, max_samples: Usize, timeout_ms: U32) -> Usize
+    _ = out_buf
+    _ = max_samples
+    _ = timeout_ms
+    0
+  end
+
+  @[cfg(os = "windows")]
+  @[nogc]
+  mut def stop() -> Void
+    hwi = self.hwi
+    if self.is_open != 0 and hwi != nil
+      st_p = g_wi_stop
+      if st_p != nil
+        f1 = st_p.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32]()
+        _ = f1(hwi)
+      end
+      rst_p = g_wi_reset
+      if rst_p != nil
+        f2 = rst_p.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32]()
+        _ = f2(hwi)
+      end
+      unp_p = g_wi_unprep
+      if unp_p != nil
+        f3 = unp_p.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[WaveHdr], U32) -> U32]()
+        hdr_sz = sizeof[WaveHdr]().to_u32
+        i: Usize = 0
+        while i < wave_in_buf_count
+          _ = f3(hwi, &self.hdrs[i], hdr_sz)
+          i += 1
+        end
+      end
+      cls_p = g_wi_close
+      if cls_p != nil
+        f4 = cls_p.as_fn[@[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32]()
+        _ = f4(hwi)
+      end
+      self.hwi = nil
+    end
+    (&self.data_ev).deinit()
+    self.is_running = 0
+    self.is_open = 0
+  end
+
+  @[cfg(not(os = "windows"))]
+  @[nogc]
+  mut def stop() -> Void
+    (&self.data_ev).deinit()
+    self.is_running = 0
+    self.is_open = 0
+  end
+end

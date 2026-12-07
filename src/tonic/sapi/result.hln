@@ -1,0 +1,318 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Windows SAPI 5 ISpPhrase and ISpRecoResult COM implementations.
+
+import "std/sync" as sync
+import "tonic/c_rt" as crt
+import "tonic/com/abi" as abi
+import "tonic/sapi/state" as state
+import "tonic/sapi/winmm" as winmm
+
+@[repr(C)]
+struct SpRecoResult
+  lp_vtbl: Ptr[ISpRecoResultVtbl]
+  refs: ComRefCount
+  reco_context: Ptr[Void]?
+  phrase_text: StaticArray[U8, 256]
+  phrase_len: Usize
+  rule_name: StaticArray[U8, 64]
+  rule_len: Usize
+  confidence: F32
+end
+
+@[nogc]
+def create_reco_result(ctx: Ptr[Void]?, text_ptr: Ptr[U8]?, text_len: Usize, rule_ptr: Ptr[U8]?, rule_len: Usize, conf: F32) -> Ptr[SpRecoResult]?
+  raw = crt.c_calloc(1, sizeof[SpRecoResult]())
+  if raw == nil
+    return nil
+  end
+  self_p = raw.as_ptr[SpRecoResult]()
+  self_p.lp_vtbl = &g_result_vtbl
+  (&self_p.refs.count).store(1)
+  self_p.reco_context = ctx
+  if ctx != nil
+    unk = ctx.as_ptr[IUnknown]()
+    _ = unk.lp_vtbl.add_ref(ctx)
+  end
+
+  pn = text_len
+  if pn > 255
+    pn = 255
+  end
+  self_p.phrase_len = pn
+  if pn > 0 and text_ptr != nil
+    _ = crt.c_memcpy((&self_p.phrase_text[0]).as_ptr[Void](), text_ptr.as_ptr[Void](), pn)
+  end
+
+  rn = rule_len
+  if rn > 63
+    rn = 63
+  end
+  self_p.rule_len = rn
+  if rn > 0 and rule_ptr != nil
+    _ = crt.c_memcpy((&self_p.rule_name[0]).as_ptr[Void](), rule_ptr.as_ptr[Void](), rn)
+  end
+
+  self_p.confidence = conf
+  state.object_created()
+  self_p
+end
+
+@[nogc]
+def destroy_reco_result(self_p: Ptr[SpRecoResult]?) -> Void
+  if self_p == nil
+    return
+  end
+  ctx = self_p.reco_context
+  if ctx != nil
+    unk = ctx.as_ptr[IUnknown]()
+    _ = unk.lp_vtbl.release(ctx)
+  end
+  state.object_destroyed()
+  crt.c_free(self_p.as_ptr[Void]())
+end
+
+@[nogc]
+def confidence_tier(conf: F32) -> I8
+  if conf >= 0.72
+    return abi.sp_high_confidence
+  end
+  if conf >= 0.42
+    return abi.sp_normal_confidence
+  end
+  abi.sp_low_confidence
+end
+
+@[nogc]
+@[callconv("winapi")]
+def res_qi(raw: Ptr[Void]?, riid: Ptr[Guid]?, ppv: Ptr[Ptr[Void]?]?) -> I32
+  if ppv == nil or riid == nil
+    return abi.hr_e_pointer
+  end
+  ppv.* = nil
+  if abi.guid_eql(riid, &abi.iid_iunknown) or abi.guid_eql(riid, &abi.iid_isp_phrase) or abi.guid_eql(riid, &abi.iid_isp_reco_result)
+    ppv.* = raw
+    _ = res_add_ref(raw)
+    return abi.hr_s_ok
+  end
+  abi.hr_e_nointerface
+end
+
+@[nogc]
+@[callconv("winapi")]
+def res_add_ref(raw: Ptr[Void]?) -> U32
+  if raw == nil
+    return 0
+  end
+  self_p = raw.as_ptr[SpRecoResult]()
+  (&self_p.refs).add_ref()
+end
+
+@[nogc]
+@[callconv("winapi")]
+def res_release(raw: Ptr[Void]?) -> U32
+  if raw == nil
+    return 0
+  end
+  self_p = raw.as_ptr[SpRecoResult]()
+  r = (&self_p.refs).release()
+  if r == 0
+    destroy_reco_result(self_p)
+  end
+  r
+end
+
+@[nogc]
+@[callconv("winapi")]
+def res_get_phrase(raw: Ptr[Void]?, pp_co_mem_phrase: Ptr[Ptr[SpPhrase]?]?) -> I32
+  if raw == nil or pp_co_mem_phrase == nil
+    return abi.hr_e_pointer
+  end
+  pp_co_mem_phrase.* = nil
+  self_p = raw.as_ptr[SpRecoResult]()
+
+  hdr_size = sizeof[SpPhrase]() + sizeof[SpPhraseElement]()
+  rule_bytes = (self_p.rule_len + 1) * sizeof[U16]()
+  text_bytes = (self_p.phrase_len + 1) * sizeof[U16]()
+  block_v = winmm.co_task_mem_alloc(hdr_size + rule_bytes + text_bytes)
+  if block_v == nil
+    return abi.hr_e_outofmemory
+  end
+  _ = crt.c_memset(block_v, 0, hdr_size + rule_bytes + text_bytes)
+  block = block_v.as_ptr[U8]()
+
+  ph = block_v.as_ptr[SpPhrase]()
+  el = block.offset(sizeof[SpPhrase]().to_isize).as_ptr[SpPhraseElement]()
+  rule_w = block.offset(hdr_size.to_isize).as_ptr[U16]()
+  text_w = block.offset((hdr_size + rule_bytes).to_isize).as_ptr[U16]()
+
+  r_src = &self_p.rule_name[0]
+  i: Usize = 0
+  while i < self_p.rule_len
+    rule_w[i] = r_src[i].to_u16
+    i += 1
+  end
+  rule_w[self_p.rule_len] = 0
+
+  t_src = &self_p.phrase_text[0]
+  j: Usize = 0
+  while j < self_p.phrase_len
+    text_w[j] = t_src[j].to_u16
+    j += 1
+  end
+  text_w[self_p.phrase_len] = 0
+
+  tier = confidence_tier(self_p.confidence)
+  el.psz_display_text = text_w
+  el.psz_lexical_form = text_w
+  el.b_display_attributes = 0x02
+  el.required_confidence = abi.sp_normal_confidence
+  el.actual_confidence = tier
+  el.sr_engine_confidence = self_p.confidence
+
+  ph.cb_size = sizeof[SpPhrase]().to_u32
+  ph.lang_id = 0x0409
+  ph.sr_engine_id = abi.clsid_sp_inproc_recognizer
+  rule_p = &ph.rule
+  rule_p.psz_name = rule_w
+  rule_p.ul_id = 1
+  rule_p.ul_count_of_elements = 1
+  rule_p.confidence = tier
+  rule_p.sr_engine_confidence = self_p.confidence
+  ph.p_elements = el
+
+  pp_co_mem_phrase.* = ph
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def res_get_ser_phrase(raw: Ptr[Void]?, pp: Ptr[Ptr[Void]?]?) -> I32
+  _ = raw
+  if pp != nil
+    pp.* = nil
+  end
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def res_get_text(raw: Ptr[Void]?, ul_start: U32, ul_count: U32, use_repl: I32, ppsz_text: Ptr[Ptr[U16]?]?, pb_attr: Ptr[U8]?) -> I32
+  _ = ul_start
+  _ = ul_count
+  _ = use_repl
+  if raw == nil or ppsz_text == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoResult]()
+  res = winmm.co_task_mem_alloc_utf16z(&self_p.phrase_text[0], self_p.phrase_len)
+  ppsz_text.* = res
+  if pb_attr != nil
+    pb_attr.* = 0x02
+  end
+  if res != nil
+    return abi.hr_s_ok
+  end
+  abi.hr_e_outofmemory
+end
+
+@[nogc]
+@[callconv("winapi")]
+def res_discard(raw: Ptr[Void]?, flags: U32) -> I32
+  _ = raw
+  _ = flags
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def res_get_times(raw: Ptr[Void]?, p_times: Ptr[SpRecoResultTimes]?) -> I32
+  _ = raw
+  if p_times == nil
+    return abi.hr_e_pointer
+  end
+  p_times.* = SpRecoResultTimes.zero()
+  abi.hr_s_ok
+end
+
+@[nogc]
+@[callconv("winapi")]
+def res_get_alts(raw: Ptr[Void]?, s: U32, c: U32, req: U32, pp: Ptr[Ptr[Void]?]?, pc_ret: Ptr[U32]?) -> I32
+  _ = raw
+  _ = s
+  _ = c
+  _ = req
+  _ = pp
+  if pc_ret != nil
+    pc_ret.* = 0
+  end
+  abi.hr_s_false
+end
+
+@[nogc]
+@[callconv("winapi")]
+def res_get_audio(raw: Ptr[Void]?, s: U32, c: U32, pp_stream: Ptr[Ptr[Void]?]?) -> I32
+  _ = raw
+  _ = s
+  _ = c
+  if pp_stream != nil
+    pp_stream.* = nil
+  end
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def res_speak_audio(raw: Ptr[Void]?, s: U32, c: U32, flags: U32, p_sn: Ptr[U32]?) -> I32
+  _ = raw
+  _ = s
+  _ = c
+  _ = flags
+  if p_sn != nil
+    p_sn.* = 0
+  end
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def res_serialize(raw: Ptr[Void]?, pp: Ptr[Ptr[Void]?]?) -> I32
+  _ = raw
+  if pp != nil
+    pp.* = nil
+  end
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def res_scale_audio(raw: Ptr[Void]?, fmt: Ptr[Guid]?, wf: Ptr[WaveFormatEx]?) -> I32
+  _ = raw
+  _ = fmt
+  _ = wf
+  abi.hr_e_notimpl
+end
+
+@[nogc]
+@[callconv("winapi")]
+def res_get_reco_context(raw: Ptr[Void]?, pp_ctx: Ptr[Ptr[Void]?]?) -> I32
+  if raw == nil or pp_ctx == nil
+    return abi.hr_e_pointer
+  end
+  self_p = raw.as_ptr[SpRecoResult]()
+  ctx = self_p.reco_context
+  pp_ctx.* = ctx
+  if ctx != nil
+    unk = ctx.as_ptr[IUnknown]()
+    _ = unk.lp_vtbl.add_ref(ctx)
+  end
+  abi.hr_s_ok
+end
+
+const g_result_vtbl: ISpRecoResultVtbl = ISpRecoResultVtbl.new(
+  &res_qi, &res_add_ref, &res_release,
+  &res_get_phrase, &res_get_ser_phrase, &res_get_text, &res_discard,
+  &res_get_times, &res_get_alts, &res_get_audio, &res_speak_audio,
+  &res_serialize, &res_scale_audio, &res_get_reco_context
+)

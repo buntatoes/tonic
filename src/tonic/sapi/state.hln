@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Global COM object and class-factory lock counters for DllCanUnloadNow.
+
+import "std/sync" as sync
+
+g_object_count: AtomicU32 = AtomicU32.zero()
+g_lock_count: AtomicU32 = AtomicU32.zero()
+
+@[nogc]
+def object_created() -> Void
+  _ = (&g_object_count).fetch_add(1)
+end
+
+@[nogc]
+def object_destroyed() -> Void
+  if (&g_object_count).load() > 0
+    _ = (&g_object_count).fetch_sub(1)
+  end
+end
+
+@[nogc]
+def lock_server(inc: Bool) -> Void
+  if inc
+    _ = (&g_lock_count).fetch_add(1)
+  elsif (&g_lock_count).load() > 0
+    _ = (&g_lock_count).fetch_sub(1)
+  end
+end
+
+@[nogc]
+def can_unload_now() -> Bool
+  (&g_object_count).load() == 0 and (&g_lock_count).load() == 0
+end

@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+
+import "tonic/games/types" as types
+
+const profile: EngineProfile = EngineProfile.new(EngineKind.ue5, "ue5", PolicyOverrides.new(false, false, false, false))

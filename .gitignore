@@ -1,8 +1,7 @@
 .zig-cache/
 zig-out/
-.dub/
+h-out/
 build/
-d-out/
 *.o
 *.obj
 *.so

@@ -1,0 +1,655 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Windows COM ABI foundations, 16-byte GUIDs, atomic reference counting,
+# SAPI 5 data structures, and compile-time verified COM vtable layouts.
+
+import "std/sync" as sync
+
+const dll_true: I32 = 1
+const dll_false: I32 = 0
+
+# Standard COM and SAPI 5 HRESULT codes.
+const hr_s_ok: I32 = 0
+const hr_s_false: I32 = 1
+const hr_e_notimpl: I32 = -2147467263
+const hr_e_nointerface: I32 = -2147467262
+const hr_e_pointer: I32 = -2147467261
+const hr_e_abort: I32 = -2147467260
+const hr_e_fail: I32 = -2147467259
+const hr_e_unexpected: I32 = -2147418113
+const hr_e_accessdenied: I32 = -2147024891
+const hr_e_handle: I32 = -2147024890
+const hr_e_outofmemory: I32 = -2147024882
+const hr_e_invalidarg: I32 = -2147024809
+const hr_class_e_noaggregation: I32 = -2147221232
+const hr_class_e_classnotavailable: I32 = -2147221231
+
+const hr_sperr_uninitialized: I32 = -2147201023
+const hr_sperr_already_initialized: I32 = -2147201022
+const hr_sperr_unsupported_format: I32 = -2147201021
+const hr_sperr_invalid_flags: I32 = -2147201020
+const hr_sperr_no_more_items: I32 = -2147200967
+const hr_sperr_not_found: I32 = -2147200966
+
+@[nogc]
+def hr_succeeded(hr: I32) -> Bool
+  hr >= 0
+end
+
+@[nogc]
+def hr_failed(hr: I32) -> Bool
+  hr < 0
+end
+
+@[repr(C)]
+struct Guid
+  data1: U32
+  data2: U16
+  data3: U16
+  data4: StaticArray[U8, 8]
+end
+
+static_assert(sizeof[Guid]() == 16, "Guid must be 16 bytes")
+
+@[nogc]
+def guid_eql(a: Ptr[Guid], b: Ptr[Guid]) -> Bool
+  if a.data1 != b.data1 or a.data2 != b.data2 or a.data3 != b.data3
+    return false
+  end
+  i: Usize = 0
+  while i < 8
+    if a.data4[i] != b.data4[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+# SAPI 5 CLSIDs
+const clsid_sp_voice: Guid = Guid.new(0x96749377, 0x3391, 0x11D2, [0x9E, 0xE3, 0x00, 0xC0, 0x4F, 0x79, 0x73, 0x96])
+const clsid_sp_inproc_recognizer: Guid = Guid.new(0x41B89B6B, 0x9399, 0x11D2, [0x96, 0x23, 0x00, 0xC0, 0x4F, 0x8E, 0xE6, 0x28])
+const clsid_sp_shared_recognizer: Guid = Guid.new(0x3BEE4890, 0x4FE9, 0x4A37, [0x8C, 0x1E, 0x5E, 0x7E, 0x12, 0x79, 0x1C, 0x1F])
+const clsid_sp_object_token_category: Guid = Guid.new(0xA910187F, 0x0C7A, 0x45AC, [0x92, 0xCC, 0x59, 0xED, 0xAF, 0xB7, 0x7B, 0x53])
+const clsid_sp_object_token: Guid = Guid.new(0xEF411752, 0x3736, 0x4CB4, [0x9C, 0x8C, 0x8E, 0xF4, 0xCC, 0xB5, 0x8E, 0xFE])
+const clsid_sp_stream: Guid = Guid.new(0x715D9C59, 0x4442, 0x11D2, [0x96, 0x05, 0x00, 0xC0, 0x4F, 0x8E, 0xE6, 0x28])
+
+# Standard COM and SAPI 5 IIDs
+const iid_iunknown: Guid = Guid.new(0x00000000, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46])
+const iid_iclass_factory: Guid = Guid.new(0x00000001, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46])
+const iid_isequential_stream: Guid = Guid.new(0x0C733A30, 0x2A1C, 0x11CE, [0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D])
+const iid_istream: Guid = Guid.new(0x0000000C, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46])
+
+const iid_isp_notify_sink: Guid = Guid.new(0x259684DC, 0x37C3, 0x11D2, [0x96, 0x03, 0x00, 0xC0, 0x4F, 0x8E, 0xE6, 0x28])
+const iid_isp_notify_source: Guid = Guid.new(0x5EFF4AEF, 0x8487, 0x11D2, [0x96, 0x1C, 0x00, 0xC0, 0x4F, 0x8E, 0xE6, 0x28])
+const iid_isp_event_source: Guid = Guid.new(0xBE7A9CCE, 0x5F9E, 0x11D2, [0x96, 0x0F, 0x00, 0xC0, 0x4F, 0x8E, 0xE6, 0x28])
+
+const iid_isp_voice: Guid = Guid.new(0x6C44DF74, 0x72B9, 0x4992, [0xA1, 0xEC, 0xEF, 0x99, 0x6E, 0x04, 0x22, 0xD4])
+const iid_isp_phrase: Guid = Guid.new(0x1A5C0354, 0xB621, 0x4B5A, [0x87, 0x91, 0xD3, 0x06, 0xED, 0x37, 0x9E, 0x53])
+const iid_isp_reco_result: Guid = Guid.new(0x20B053BE, 0xE235, 0x43CD, [0x9A, 0x2A, 0x8D, 0x17, 0xA4, 0x8B, 0x78, 0x42])
+const iid_isp_properties: Guid = Guid.new(0x5B4FB971, 0xB115, 0x4DE1, [0xAD, 0x97, 0xE4, 0x82, 0xE3, 0xBF, 0x6E, 0xE4])
+const iid_isp_recognizer: Guid = Guid.new(0xC2B5F241, 0xDAA0, 0x4507, [0x9E, 0x16, 0x5A, 0x1E, 0xAA, 0x2B, 0x7A, 0x5C])
+const iid_isp_reco_context: Guid = Guid.new(0xF740A62F, 0x7C15, 0x489E, [0x82, 0x34, 0x94, 0x0A, 0x33, 0xD9, 0x27, 0x2D])
+const iid_isp_grammar_builder: Guid = Guid.new(0x8137828F, 0x591A, 0x4A42, [0xBE, 0x58, 0x49, 0xEA, 0x7E, 0xBA, 0xAC, 0x68])
+const iid_isp_reco_grammar: Guid = Guid.new(0x2177DB29, 0x7F45, 0x47D0, [0x85, 0x54, 0x06, 0x7E, 0x91, 0xC8, 0x05, 0x02])
+
+const iid_isp_data_key: Guid = Guid.new(0x14056581, 0xE16C, 0x11D2, [0xBB, 0x90, 0x00, 0xC0, 0x4F, 0x8E, 0xE6, 0xC0])
+const iid_isp_object_token_category: Guid = Guid.new(0x2D3D3845, 0x39AF, 0x4850, [0xBB, 0xF9, 0x40, 0xB4, 0x97, 0x80, 0x01, 0x1D])
+const iid_isp_object_token: Guid = Guid.new(0x14056589, 0xE16C, 0x11D2, [0xBB, 0x90, 0x00, 0xC0, 0x4F, 0x8E, 0xE6, 0xC0])
+const iid_ienum_sp_object_tokens: Guid = Guid.new(0x06B64F9E, 0x7FDA, 0x11D2, [0xB4, 0xF2, 0x00, 0xC0, 0x4F, 0x79, 0x73, 0x96])
+const iid_isp_stream_format: Guid = Guid.new(0xBED530BE, 0x2606, 0x4F4D, [0xA1, 0xC0, 0x54, 0xC5, 0xCD, 0xA5, 0x56, 0x6F])
+const iid_isp_stream: Guid = Guid.new(0x12E3CCA9, 0x7518, 0x44C5, [0xA5, 0xE7, 0xBA, 0x5A, 0x79, 0xCB, 0x92, 0x9E])
+
+@[repr(C)]
+struct ComRefCount
+  count: AtomicU32
+
+  @[nogc]
+  mut def add_ref() -> U32
+    (&self.count).fetch_add(1) + 1
+  end
+
+  @[nogc]
+  mut def release() -> U32
+    (&self.count).fetch_sub(1) - 1
+  end
+
+  @[nogc]
+  mut def load() -> U32
+    (&self.count).load()
+  end
+end
+
+# SpeakFlags
+const spf_default: U32 = 0
+const spf_async: U32 = 1
+const spf_purge_before_speak: U32 = 2
+const spf_is_filename: U32 = 4
+const spf_is_xml: U32 = 8
+const spf_is_not_xml: U32 = 16
+const spf_persist_xml: U32 = 32
+const spf_nlp_speak_punc: U32 = 64
+const spf_parse_sapi: U32 = 128
+const spf_parse_ssml: U32 = 256
+
+# SpRunState
+const sprs_done: U32 = 1
+const sprs_is_speaking: U32 = 2
+
+@[repr(I32)]
+enum SpvPriority
+  spvpri_normal = 0
+  spvpri_alert = 1
+  spvpri_over = 2
+end
+
+@[repr(U16)]
+enum SpEventEnum
+  spei_undefined = 0
+  spei_start_input_stream = 1
+  spei_end_input_stream = 2
+  spei_voice_change = 3
+  spei_tts_bookmark = 4
+  spei_word_boundary = 5
+  spei_phoneme = 6
+  spei_sentence_boundary = 7
+  spei_viseme = 8
+  spei_tts_audio_level = 9
+  spei_sound_start = 34
+  spei_sound_end = 35
+  spei_phrase_start = 36
+  spei_recognition = 38
+  spei_hypothesis = 39
+  spei_false_recognition = 43
+end
+
+@[repr(I32)]
+enum SpRecoState
+  sprst_inactive = 0
+  sprst_active = 1
+  sprst_active_always = 2
+  sprst_inactive_with_purge = 3
+end
+
+@[repr(I32)]
+enum SpGrammarState
+  spgs_enabled = 0
+  spgs_disabled = 1
+  spgs_exclusive = 3
+end
+
+@[repr(I32)]
+enum SpRuleState
+  sprs_inactive = 0
+  sprs_active = 1
+  sprs_active_with_auto_pause = 3
+  sprs_active_user_delimited = 4
+end
+
+@[repr(I32)]
+enum SpContextState
+  spcs_disabled = 0
+  spcs_enabled = 1
+end
+
+# SpEventParamType
+const spet_lparam_is_undefined: U16 = 0
+const spet_lparam_is_token: U16 = 1
+const spet_lparam_is_object: U16 = 2
+const spet_lparam_is_pointer: U16 = 3
+const spet_lparam_is_string: U16 = 4
+
+const sp_getwholephrase: U32 = 0xFFFFFFFF
+const sp_low_confidence: I8 = -1
+const sp_normal_confidence: I8 = 0
+const sp_high_confidence: I8 = 1
+
+@[repr(C)]
+struct SpEvent
+  e_event_id: U16
+  el_param_type: U16
+  ul_stream_num: U32
+  ull_audio_stream_offset: U64
+  w_param: Usize
+  l_param: Isize
+end
+
+@[repr(C)]
+struct SpEventSourceInfo
+  ull_event_interest: U64
+  ull_queued_interest: U64
+  ul_count: U32
+end
+
+@[repr(C)]
+struct SpVoiceStatus
+  ul_current_stream: U32
+  ul_last_stream_queued: U32
+  hr_last_result: I32
+  dw_running_state: U32
+  ul_input_word_pos: U32
+  ul_input_word_len: U32
+  ul_input_sent_pos: U32
+  ul_input_sent_len: U32
+  l_bookmark_id: I32
+  phoneme_id: U16
+  viseme_id: U16
+  dw_reserved1: U32
+  dw_reserved2: U32
+end
+
+@[repr(C)]
+struct SpAudioStatus
+  cb_free_buff_space: I32
+  cb_non_blocking_io: U32
+  state: I32
+  cur_seek_pos: U64
+  cur_device_pos: U64
+  dw_audio_level: U32
+  dw_reserved2: U32
+end
+
+@[repr(C)]
+struct SpRecognizerStatus
+  audio_status: SpAudioStatus
+  ull_recognition_stream_pos: U64
+  ul_stream_number: U32
+  ul_num_active: U32
+  clsid_engine: Guid
+  c_lang_ids: U32
+  a_lang_id: StaticArray[U16, 20]
+  ull_recognition_stream_time: U64
+end
+
+@[repr(C)]
+struct SpRecoContextStatus
+  e_interference: I32
+  sz_request_type_of_ui: StaticArray[U16, 255]
+  dw_reserved1: U32
+  dw_reserved2: U32
+end
+
+@[repr(C)]
+struct WaveFormatEx
+  w_format_tag: U16
+  n_channels: U16
+  n_samples_per_sec: U32
+  n_avg_bytes_per_sec: U32
+  n_block_align: U16
+  w_bits_per_sample: U16
+  cb_size: U16
+end
+
+@[repr(C)]
+struct FileTime
+  dw_low_date_time: U32
+  dw_high_date_time: U32
+end
+
+@[repr(C)]
+struct SpPhraseRule
+  psz_name: Ptr[U16]?
+  ul_id: U32
+  ul_first_element: U32
+  ul_count_of_elements: U32
+  p_next_sibling: Ptr[SpPhraseRule]?
+  p_first_child: Ptr[SpPhraseRule]?
+  sr_engine_confidence: F32
+  confidence: I8
+end
+
+@[repr(C)]
+struct SpPhraseElement
+  ul_audio_time_offset: U32
+  ul_audio_size_time: U32
+  ul_audio_stream_offset: U32
+  ul_audio_size_bytes: U32
+  ul_retained_stream_offset: U32
+  ul_retained_size_bytes: U32
+  psz_display_text: Ptr[U16]?
+  psz_lexical_form: Ptr[U16]?
+  psz_pronunciation: Ptr[U16]?
+  b_display_attributes: U8
+  required_confidence: I8
+  actual_confidence: I8
+  reserved: U8
+  sr_engine_confidence: F32
+end
+
+@[repr(C)]
+struct SpPhrase
+  cb_size: U32
+  lang_id: U16
+  w_homophone_group_id: U16
+  ull_grammar_id: U64
+  ft_start_time: U64
+  ull_audio_stream_position: U64
+  ul_audio_size_bytes: U32
+  ul_retained_size_bytes: U32
+  ul_audio_size_time: U32
+  rule: SpPhraseRule
+  p_properties: Ptr[Void]?
+  p_elements: Ptr[SpPhraseElement]?
+  c_replacements: U32
+  p_replacements: Ptr[Void]?
+  sr_engine_id: Guid
+  ul_sr_engine_private_data_size: U32
+  p_sr_engine_private_data: Ptr[U8]?
+end
+
+@[repr(C)]
+struct SpRecoResultTimes
+  ft_stream_time: FileTime
+  ull_length: U64
+  dw_tick_count: U32
+  ull_start: U64
+end
+
+# COM interface vtable layouts
+@[repr(C)]
+struct IUnknownVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Guid]?, Ptr[Ptr[Void]?]?) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+end
+
+@[repr(C)]
+struct IUnknown
+  lp_vtbl: Ptr[IUnknownVtbl]
+end
+
+static_assert(sizeof[IUnknownVtbl]() == 3 * sizeof[Ptr[Void]](), "IUnknownVtbl must have 3 slots")
+
+@[repr(C)]
+struct IClassFactoryVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Guid]?, Ptr[Ptr[Void]?]?) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  create_instance: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, Ptr[Guid]?, Ptr[Ptr[Void]?]?) -> I32
+  lock_server: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, I32) -> I32
+end
+
+@[repr(C)]
+struct IClassFactory
+  lp_vtbl: Ptr[IClassFactoryVtbl]
+end
+
+static_assert(sizeof[IClassFactoryVtbl]() == 5 * sizeof[Ptr[Void]](), "IClassFactoryVtbl must have 5 slots")
+
+@[repr(C)]
+struct ISpNotifySinkVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Guid]?, Ptr[Ptr[Void]?]?) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  notify: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> I32
+end
+
+@[repr(C)]
+struct ISpNotifySink
+  lp_vtbl: Ptr[ISpNotifySinkVtbl]
+end
+
+static_assert(sizeof[ISpNotifySinkVtbl]() == 4 * sizeof[Ptr[Void]](), "ISpNotifySinkVtbl must have 4 slots")
+
+@[repr(C)]
+struct ISpNotifyCallbackVtbl
+  notify_callback: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Usize, Isize) -> I32
+end
+
+@[repr(C)]
+struct ISpNotifyCallback
+  lp_vtbl: Ptr[ISpNotifyCallbackVtbl]
+end
+
+static_assert(sizeof[ISpNotifyCallbackVtbl]() == 1 * sizeof[Ptr[Void]](), "ISpNotifyCallbackVtbl must have 1 slot")
+
+@[repr(C)]
+struct ISpVoiceVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Guid]?, Ptr[Ptr[Void]?]?) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  set_notify_sink: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?) -> I32
+  set_notify_window_message: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, U32, Usize, Isize) -> I32
+  set_notify_callback_function: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, Usize, Isize) -> I32
+  set_notify_callback_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, Usize, Isize) -> I32
+  set_notify_win32_event: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> I32
+  wait_for_notify_event: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32) -> I32
+  get_notify_event_handle: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> Ptr[Void]?
+  set_interest: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U64, U64) -> I32
+  get_events: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32, Ptr[SpEvent]?, Ptr[U32]?) -> I32
+  get_info: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[SpEventSourceInfo]?) -> I32
+  set_output: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, I32) -> I32
+  get_output_object_token: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  get_output_stream: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  pause: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> I32
+  resume: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> I32
+  set_voice: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?) -> I32
+  get_voice: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  speak: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, U32, Ptr[U32]?) -> I32
+  speak_stream: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, U32, Ptr[U32]?) -> I32
+  get_status: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[SpVoiceStatus]?, Ptr[Ptr[U16]?]?) -> I32
+  skip: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, I32, Ptr[U32]?) -> I32
+  set_priority: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, SpvPriority) -> I32
+  get_priority: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[SpvPriority]?) -> I32
+  set_alert_boundary: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, SpEventEnum) -> I32
+  get_alert_boundary: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[SpEventEnum]?) -> I32
+  set_rate: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, I32) -> I32
+  get_rate: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[I32]?) -> I32
+  set_volume: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U16) -> I32
+  get_volume: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?) -> I32
+  wait_until_done: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32) -> I32
+  set_sync_speak_timeout: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32) -> I32
+  get_sync_speak_timeout: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U32]?) -> I32
+  is_ui_supported: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[Void]?, U32, Ptr[I32]?) -> I32
+  display_ui: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, Ptr[U16]?, Ptr[U16]?, Ptr[Void]?, U32) -> I32
+end
+
+static_assert(sizeof[ISpVoiceVtbl]() == 37 * sizeof[Ptr[Void]](), "ISpVoiceVtbl must have 37 slots")
+
+@[repr(C)]
+struct IEnumSpObjectTokensVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Guid]?, Ptr[Ptr[Void]?]?) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  enum_next: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32, Ptr[Ptr[Void]?]?, Ptr[U32]?) -> I32
+  skip: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32) -> I32
+  reset: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> I32
+  clone: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  item: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32, Ptr[Ptr[Void]?]?) -> I32
+  get_count: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U32]?) -> I32
+end
+
+static_assert(sizeof[IEnumSpObjectTokensVtbl]() == 9 * sizeof[Ptr[Void]](), "IEnumSpObjectTokensVtbl must have 9 slots")
+
+@[repr(C)]
+struct ISpObjectTokenVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Guid]?, Ptr[Ptr[Void]?]?) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  set_data: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, U32, Ptr[U8]?) -> I32
+  get_data: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[U32]?, Ptr[U8]?) -> I32
+  set_string_value: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[U16]?) -> I32
+  get_string_value: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[Ptr[U16]?]?) -> I32
+  set_dword: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, U32) -> I32
+  get_dword: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[U32]?) -> I32
+  open_key: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[Ptr[Void]?]?) -> I32
+  create_key: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[Ptr[Void]?]?) -> I32
+  delete_key: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?) -> I32
+  delete_value: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?) -> I32
+  enum_keys: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32, Ptr[Ptr[U16]?]?) -> I32
+  enum_values: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32, Ptr[Ptr[U16]?]?) -> I32
+  set_id: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[U16]?, I32) -> I32
+  get_id: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[U16]?]?) -> I32
+  get_category: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  create_instance: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, U32, Ptr[Guid]?, Ptr[Ptr[Void]?]?) -> I32
+  get_storage_file_name: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Guid]?, Ptr[U16]?, Ptr[U16]?, U32, Ptr[Ptr[U16]?]?) -> I32
+  remove_storage_file_name: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Guid]?, Ptr[U16]?, I32) -> I32
+  remove: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Guid]?) -> I32
+  is_ui_supported: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[Void]?, U32, Ptr[Void]?, Ptr[I32]?) -> I32
+  display_ui: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, Ptr[U16]?, Ptr[U16]?, Ptr[Void]?, U32, Ptr[Void]?) -> I32
+  matches_attributes: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[I32]?) -> I32
+end
+
+static_assert(sizeof[ISpObjectTokenVtbl]() == 25 * sizeof[Ptr[Void]](), "ISpObjectTokenVtbl must have 25 slots")
+
+@[repr(C)]
+struct ISpObjectTokenCategoryVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Guid]?, Ptr[Ptr[Void]?]?) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  set_data: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, U32, Ptr[U8]?) -> I32
+  get_data: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[U32]?, Ptr[U8]?) -> I32
+  set_string_value: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[U16]?) -> I32
+  get_string_value: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[Ptr[U16]?]?) -> I32
+  set_dword: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, U32) -> I32
+  get_dword: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[U32]?) -> I32
+  open_key: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[Ptr[Void]?]?) -> I32
+  create_key: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[Ptr[Void]?]?) -> I32
+  delete_key: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?) -> I32
+  delete_value: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?) -> I32
+  enum_keys: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32, Ptr[Ptr[U16]?]?) -> I32
+  enum_values: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32, Ptr[Ptr[U16]?]?) -> I32
+  set_id: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, I32) -> I32
+  get_id: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[U16]?]?) -> I32
+  get_data_key: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, I32, Ptr[Ptr[Void]?]?) -> I32
+  enum_tokens: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[U16]?, Ptr[Ptr[Void]?]?) -> I32
+  set_default_token_id: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?) -> I32
+  get_default_token_id: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[U16]?]?) -> I32
+end
+
+static_assert(sizeof[ISpObjectTokenCategoryVtbl]() == 21 * sizeof[Ptr[Void]](), "ISpObjectTokenCategoryVtbl must have 21 slots")
+
+@[repr(C)]
+struct ISpPhraseVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Guid]?, Ptr[Ptr[Void]?]?) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  get_phrase: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[SpPhrase]?]?) -> I32
+  get_serialized_phrase: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  get_text: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32, U32, I32, Ptr[Ptr[U16]?]?, Ptr[U8]?) -> I32
+  discard: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32) -> I32
+end
+
+static_assert(sizeof[ISpPhraseVtbl]() == 7 * sizeof[Ptr[Void]](), "ISpPhraseVtbl must have 7 slots")
+
+@[repr(C)]
+struct ISpRecoResultVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Guid]?, Ptr[Ptr[Void]?]?) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  get_phrase: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[SpPhrase]?]?) -> I32
+  get_serialized_phrase: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  get_text: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32, U32, I32, Ptr[Ptr[U16]?]?, Ptr[U8]?) -> I32
+  discard: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32) -> I32
+  get_result_times: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[SpRecoResultTimes]?) -> I32
+  get_alternates: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32, U32, U32, Ptr[Ptr[Void]?]?, Ptr[U32]?) -> I32
+  get_audio: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32, U32, Ptr[Ptr[Void]?]?) -> I32
+  speak_audio: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32, U32, U32, Ptr[U32]?) -> I32
+  serialize: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  scale_audio: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Guid]?, Ptr[WaveFormatEx]?) -> I32
+  get_reco_context: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+end
+
+static_assert(sizeof[ISpRecoResultVtbl]() == 14 * sizeof[Ptr[Void]](), "ISpRecoResultVtbl must have 14 slots")
+
+@[repr(C)]
+struct ISpRecoGrammarVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Guid]?, Ptr[Ptr[Void]?]?) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  reset_grammar: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U16) -> I32
+  get_rule: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, U32, U32, I32, Ptr[Ptr[Void]?]?) -> I32
+  clear_rule: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?) -> I32
+  create_new_state: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  add_word_transition: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, Ptr[Void]?, Ptr[U16]?, Ptr[U16]?, I32, F32, Ptr[Void]?) -> I32
+  add_rule_transition: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, Ptr[Void]?, Ptr[Void]?, F32, Ptr[Void]?) -> I32
+  add_resource: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, Ptr[U16]?, Ptr[U16]?) -> I32
+  commit: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32) -> I32
+  get_grammar_id: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U64]?) -> I32
+  get_reco_context: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  load_cmd_from_file: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, I32) -> I32
+  load_cmd_from_object: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Guid]?, Ptr[U16]?, I32) -> I32
+  load_cmd_from_resource: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, Ptr[U16]?, Ptr[U16]?, U16, I32) -> I32
+  load_cmd_from_memory: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, I32) -> I32
+  load_cmd_from_proprietary_grammar: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Guid]?, Ptr[U16]?, Ptr[Void]?, U32, I32) -> I32
+  set_rule_state: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[Void]?, SpRuleState) -> I32
+  set_rule_id_state: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32, SpRuleState) -> I32
+  load_dictation: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, I32) -> I32
+  unload_dictation: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> I32
+  set_dictation_state: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, SpRuleState) -> I32
+  set_word_sequence_data: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, U32, Ptr[Void]?) -> I32
+  set_text_selection: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?) -> I32
+  is_pronounceable: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[I32]?) -> I32
+  set_grammar_state: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, SpGrammarState) -> I32
+  save_cmd: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, Ptr[Ptr[U16]?]?) -> I32
+  get_grammar_state: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[SpGrammarState]?) -> I32
+end
+
+static_assert(sizeof[ISpRecoGrammarVtbl]() == 29 * sizeof[Ptr[Void]](), "ISpRecoGrammarVtbl must have 29 slots")
+
+@[repr(C)]
+struct ISpRecoContextVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Guid]?, Ptr[Ptr[Void]?]?) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  set_notify_sink: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?) -> I32
+  set_notify_window_message: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, U32, Usize, Isize) -> I32
+  set_notify_callback_function: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, Usize, Isize) -> I32
+  set_notify_callback_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, Usize, Isize) -> I32
+  set_notify_win32_event: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> I32
+  wait_for_notify_event: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32) -> I32
+  get_notify_event_handle: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> Ptr[Void]?
+  set_interest: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U64, U64) -> I32
+  get_events: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32, Ptr[SpEvent]?, Ptr[U32]?) -> I32
+  get_info: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[SpEventSourceInfo]?) -> I32
+  get_recognizer: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  create_grammar: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U64, Ptr[Ptr[Void]?]?) -> I32
+  get_status: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[SpRecoContextStatus]?) -> I32
+  get_max_alternates: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U32]?) -> I32
+  set_max_alternates: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32) -> I32
+  set_audio_options: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, I32, Ptr[Guid]?, Ptr[WaveFormatEx]?) -> I32
+  get_audio_options: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[I32]?, Ptr[Guid]?, Ptr[Ptr[WaveFormatEx]?]?) -> I32
+  deserialize_result: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  bookmark: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, I32, U64, Isize) -> I32
+  set_adaptation_data: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, U32) -> I32
+  pause: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32) -> I32
+  resume: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32) -> I32
+  set_voice: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, I32) -> I32
+  get_voice: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  set_voice_purge_event: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U64) -> I32
+  get_voice_purge_event: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U64]?) -> I32
+  set_context_state: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, SpContextState) -> I32
+  get_context_state: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[SpContextState]?) -> I32
+end
+
+static_assert(sizeof[ISpRecoContextVtbl]() == 31 * sizeof[Ptr[Void]](), "ISpRecoContextVtbl must have 31 slots")
+
+@[repr(C)]
+struct ISpRecognizerVtbl
+  query_interface: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Guid]?, Ptr[Ptr[Void]?]?) -> I32
+  add_ref: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  release: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> U32
+  set_property_num: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, I32) -> I32
+  get_property_num: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[I32]?) -> I32
+  set_property_string: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[U16]?) -> I32
+  get_property_string: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[Ptr[U16]?]?) -> I32
+  set_recognizer: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?) -> I32
+  get_recognizer: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  set_input: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, I32) -> I32
+  get_input_object_token: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  get_input_stream: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  create_reco_context: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  get_reco_profile: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Ptr[Void]?]?) -> I32
+  set_reco_profile: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?) -> I32
+  is_shared_instance: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> I32
+  get_reco_state: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[SpRecoState]?) -> I32
+  set_reco_state: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, SpRecoState) -> I32
+  get_status: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[SpRecognizerStatus]?) -> I32
+  get_format: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, I32, Ptr[Guid]?, Ptr[Ptr[WaveFormatEx]?]?) -> I32
+  is_ui_supported: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[U16]?, Ptr[Void]?, U32, Ptr[I32]?) -> I32
+  display_ui: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?, Ptr[U16]?, Ptr[U16]?, Ptr[Void]?, U32) -> I32
+  emulate_recognition: @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?) -> I32
+end
+
+static_assert(sizeof[ISpRecognizerVtbl]() == 23 * sizeof[Ptr[Void]](), "ISpRecognizerVtbl must have 23 slots")

@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Shared Tier 1/2/3 speech compatibility policy types.
+
+@[repr(U8)]
+enum GameStatus
+  unverified = 0
+  playable = 1
+  platinum = 2
+end
+
+@[repr(U8)]
+enum EngineKind
+  generic = 0
+  unity = 1
+  ue4 = 2
+  ue5 = 3
+  sdl_love = 4
+end
+
+@[repr(C)]
+struct PolicyOverrides
+  has_force_sync_speak: Bool
+  force_sync_speak: Bool
+  has_relaxed_asr_threshold: Bool
+  relaxed_asr_threshold: Bool
+end
+
+@[repr(C)]
+struct CorePolicy
+  force_sync_speak: Bool
+  relaxed_asr_threshold: Bool
+
+  @[nogc]
+  def apply(ov: PolicyOverrides) -> CorePolicy
+    out_pol = CorePolicy.new(@force_sync_speak, @relaxed_asr_threshold)
+    if ov.has_force_sync_speak
+      out_pol.force_sync_speak = ov.force_sync_speak
+    end
+    if ov.has_relaxed_asr_threshold
+      out_pol.relaxed_asr_threshold = ov.relaxed_asr_threshold
+    end
+    out_pol
+  end
+end
+
+@[repr(C)]
+struct EngineProfile
+  kind: EngineKind
+  slug: String
+  overrides: PolicyOverrides
+end
+
+@[repr(C)]
+struct GameProfile
+  appid: String
+  name: String
+  exe: String
+  engine: EngineKind
+  status: GameStatus
+  overrides: PolicyOverrides
+end
+
+const empty_overrides: PolicyOverrides = PolicyOverrides.new(false, false, false, false)
+const default_core_policy: CorePolicy = CorePolicy.new(false, false)
+const empty_game_profile: GameProfile = GameProfile.new("", "", "", EngineKind.generic, GameStatus.unverified, PolicyOverrides.new(false, false, false, false))
