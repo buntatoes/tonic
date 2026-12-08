@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: BSD-3-Clause
 # Copyright (c) 2026 buntatoes
 #
 # Lightweight W3C SSML and SAPI 5 XML prosody and break segment parser.

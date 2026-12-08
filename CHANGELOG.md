@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Rewrote Tonic completely from D (`-betterC`) to native `--no-gc` H (`src/tonic/*.hln`), orchestrated via `build.zig` (`hlc` + Zig linker) for `libtonic.so`, the `tonic` CLI, and multi-arch Windows `sapi.dll` (`x86_64`, `i386`, `aarch64`), removing the D/LDC toolchain dependency.
 - Defaulted `x86_64` release builds to the portable `x86_64_v2` baseline (`glibc 2.31`) with hidden ELF symbol visibility.
 - Standardized repository licensing, trademark notices, and static `README.md`.
+- Relicensed Tonic from `Apache-2.0` to `BSD-3-Clause` across `LICENSE`, `NOTICE`, badges, CLI output, documentation, and source SPDX headers.
 
 ### Fixed
 - Cross-language interop and build fixes across toolchain migrations.

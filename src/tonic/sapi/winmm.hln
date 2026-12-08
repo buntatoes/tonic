@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: BSD-3-Clause
 # Copyright (c) 2026 buntatoes
 #
 # Dynamic Win32/WinMM/OLE32/User32 bridge on Windows PE with POSIX host fallbacks.

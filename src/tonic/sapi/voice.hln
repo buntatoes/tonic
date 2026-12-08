@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: BSD-3-Clause
 # Copyright (c) 2026 buntatoes
 #
 # SAPI 5 COM IClassFactory (all 5 CLSIDs) and ISpVoice backed by Klatt TTS,

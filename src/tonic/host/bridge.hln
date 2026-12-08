@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: BSD-3-Clause
 # Copyright (c) 2026 buntatoes
 #
 # Optional runtime Linux host speech bridge probing libspeechd.so.2 via dlopen.

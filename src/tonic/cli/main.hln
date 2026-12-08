@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: BSD-3-Clause
 # Copyright (c) 2026 buntatoes
 #
 # Native CLI for Tonic (tonic info, tonic speak, tonic recognize).
@@ -18,7 +18,7 @@ end
 
 @[nogc]
 def print_usage() -> Void
-  s1 = "Tonic - From-scratch Apache-2.0 Speech Synthesis & Finite-Grammar ASR Engine\n\n"
+  s1 = "Tonic - From-scratch BSD-3-Clause Speech Synthesis & Finite-Grammar ASR Engine\n\n"
   s2 = "Usage:\n"
   s3 = "  tonic info\n"
   s4 = "  tonic speak \"<text>\" [--wav <out.wav>] [--rate <-10..10>] [--volume <0..100>] [--ssml]\n"
@@ -40,7 +40,7 @@ def cmd_info() -> I32
   st = (&hb).status()
 
   f_ver = "Tonic %s\n"
-  f_lic = "  License:            Apache-2.0\n"
+  f_lic = "  License:            BSD-3-Clause\n"
   f_tts = "  TTS Engine:         Klatt-style 3-formant resonator synthesizer (%u Hz, 16-bit PCM) + SSML/SAPI XML\n"
   f_asr = "  ASR Engine:         Radix-2 FFT (%zu-pt), %zu-band Mel, %zu-dim MFCC, banded DTW\n"
   f_grm = "  Grammar Formats:    W3C SRGS XML, SAPI 5 XML, and plain phrase lists\n"

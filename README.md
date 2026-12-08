@@ -5,11 +5,11 @@
 <h1 align="center">Tonic</h1>
 
 <p align="center">
-  <strong>From-scratch Apache-2.0 speech synthesis (TTS), finite-grammar MFCC/DTW ASR, and Windows SAPI 5 (<code>sapi.dll</code>) engine in H for <a href="https://github.com/buntatoes/pisco">Pisco</a> and <a href="https://github.com/buntatoes/vodka">Vodka</a>.</strong>
+  <strong>From-scratch BSD-3-Clause speech synthesis (TTS), finite-grammar MFCC/DTW ASR, and Windows SAPI 5 (<code>sapi.dll</code>) engine in H for <a href="https://github.com/buntatoes/pisco">Pisco</a> and <a href="https://github.com/buntatoes/vodka">Vodka</a>.</strong>
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="License: Apache-2.0" src="assets/badges/license-apache2.svg" /></a>
+  <a href="LICENSE"><img alt="License: BSD-3-Clause" src="assets/badges/license-bsd3.svg" /></a>
   <img alt="Frontend: SAPI 5" src="assets/badges/api-sapi5.svg" />
   <img alt="Status: Alpha" src="assets/badges/status-alpha.svg" />
 </p>
@@ -52,4 +52,4 @@ See [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/buntat
 
 ## License & Non-Affiliation
 
-Source code is `Apache-2.0` (`Copyright (c) 2026 buntatoes`; [LICENSE](LICENSE)). The Tonic name and logo are `All rights reserved`. Independent open-source project; not affiliated with Microsoft or Valve.
+Source code is `BSD-3-Clause` (`Copyright (c) 2026 buntatoes`; [LICENSE](LICENSE)). The Tonic name and logo are `All rights reserved`. Independent open-source project; not affiliated with Microsoft or Valve.
